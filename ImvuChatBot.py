@@ -2,739 +2,161 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import copy
+import hashlib
 import json
+import queue
 import re
+import socket
 import sys
 import threading
+import uuid
+import webbrowser
+from collections import deque
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-
-from PySide6.QtCore import QObject, QRectF, QSettings, QSize, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QImage,
-                           QKeySequence, QPainter, QPainterPath, QPixmap,
-                           QPen, QShortcut)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
-                               QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMainWindow, QMessageBox,
-                               QPushButton, QSplitter, QTabWidget, QTextEdit,
-                               QVBoxLayout, QWidget)
+from urllib.parse import parse_qs, unquote, urlparse
 
 try:
     import requests
-except Exception as _e:
-    requests = None
-    _REQ_ERR = str(_e)
+    from requests.adapters import HTTPAdapter
+except Exception as e:
+    sys.exit(f"Установите requests: pip install requests websockets ({e})")
 
 try:
     import websockets
-except Exception as _e:
-    websockets = None
-    _WS_ERR = str(_e)
+except Exception as e:
+    sys.exit(f"Установите websockets: pip install requests websockets ({e})")
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-LOG_PATH = APP_DIR / "bot_debug.log"
+OUTFITS_PATH = APP_DIR / "outfits.json"
+CACHE_3D_DIR = APP_DIR / "cache_3d"
+ENGINE_CACHE_DIR = CACHE_3D_DIR / "engine"
+ASSET_CACHE_DIR = CACHE_3D_DIR / "assets"
 
 IMQ_ENDPOINT = "wss://wss-imq.imvu.com/streaming/imvu_pre"
-DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+POLARIS_URL = "https://api.imvu.com/bootstrap/polaris"
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+)
+DEFAULT_PORT = 8080
 
-MAX_PACKETS = 500
-AVATAR_SIZE = 300
-
-import logging
-logging.basicConfig(filename=str(LOG_PATH), level=logging.INFO)
-
-
-def make_qss() -> str:
-    p = {
-        "BG":      "#14161f",
-        "PANEL":   "#1c1f2b",
-        "PANEL2":  "#242838",
-        "BORDER":  "#32374a",
-        "TEXT":    "#e6e8f0",
-        "MUTED":   "#9aa0b5",
-        "ACCENT":  "#c93cd0",
-        "ACCENT_H":"#a92bb1",
-        "ON_ACC":  "#ffffff",
-        "DANGER":  "#f4547c",
-        "OK":      "#3ddc84",
-        "SEL":     "rgba(201,60,208,0.25)",
-    }
-    qss = """
-    * { font-size: 13px; }
-    QWidget              { background: $BG; color: $TEXT; }
-
-    QTabWidget::pane     { border: 1px solid $BORDER; border-radius: 10px;
-                           top: -1px; background: $BG; }
-    QTabBar::tab         { background: transparent; color: $MUTED;
-                           padding: 9px 18px; margin-right: 4px;
-                           border: 1px solid transparent;
-                           border-top-left-radius: 9px;
-                           border-top-right-radius: 9px; }
-    QTabBar::tab:selected{ background: $PANEL; color: $TEXT;
-                           border: 1px solid $BORDER; border-bottom: none; }
-    QTabBar::tab:hover   { color: $TEXT; }
-
-    QLineEdit, QTextEdit { background: $PANEL; border: 1px solid $BORDER;
-                           border-radius: 9px; padding: 8px 12px;
-                           selection-background-color: $SEL; }
-    QLineEdit:focus      { border-color: $ACCENT; }
-    QTextEdit[mono="1"]  { font-family: 'Consolas','DejaVu Sans Mono',monospace;
-                           font-size: 12px; }
-
-    QPushButton          { background: $PANEL; border: 1px solid $BORDER;
-                           border-radius: 9px; padding: 8px 16px; color: $TEXT; }
-    QPushButton:hover    { background: $PANEL2; border-color: $MUTED; }
-    QPushButton:pressed  { background: $BORDER; }
-    QPushButton:disabled { color: $MUTED; }
-    QPushButton[variant="primary"]       { background: $ACCENT;
-                                           border-color: $ACCENT;
-                                           color: $ON_ACC; font-weight: 700; }
-    QPushButton[variant="primary"]:hover { background: $ACCENT_H; }
-    QPushButton[variant="danger"]        { color: $DANGER; }
-
-    QListWidget          { background: $PANEL; border: 1px solid $BORDER;
-                           border-radius: 10px; padding: 4px;
-                           outline: none; }
-    QListWidget::item    { padding: 6px 8px; border-radius: 8px; margin: 1px; }
-    QListWidget::item:hover    { background: $PANEL2; }
-    QListWidget::item:selected { background: $SEL; color: $TEXT; }
-
-    QHeaderView::section { background: $PANEL2; color: $MUTED; border: none;
-                           padding: 6px; font-weight: 700; }
-    QLabel#Hint          { color: $MUTED; font-size: 11px; }
-    QLabel#Big           { font-size: 15px; font-weight: 800; }
-
-    #Panel               { background: $PANEL; border: 1px solid $BORDER;
-                           border-radius: 12px; }
-    QStatusBar           { background: $PANEL; border-top: 1px solid $BORDER;
-                           color: $MUTED; }
-    QMenu                { background: $PANEL; border: 1px solid $BORDER;
-                           border-radius: 10px; padding: 6px; }
-    QMenu::item          { padding: 7px 26px 7px 14px; border-radius: 6px; }
-    QMenu::item:selected { background: $SEL; }
-
-    QScrollBar:vertical  { background: transparent; width: 10px; margin: 2px; }
-    QScrollBar::handle:vertical { background: $BORDER; border-radius: 5px;
-                                  min-height: 30px; }
-    QScrollBar::handle:vertical:hover { background: $MUTED; }
-    QScrollBar:horizontal{ background: transparent; height: 10px; margin: 2px; }
-    QScrollBar::handle:horizontal { background: $BORDER; border-radius: 5px;
-                                    min-width: 30px; }
-    QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-    """
-    for k, v in sorted(p.items(), key=lambda kv: -len(kv[0])):
-        qss = qss.replace(f"${k}", v)
-    return qss
+NORTHSTAR_FILES = {
+    "Northstar.load.js": {
+        "url": "https://webasset-akm.imvu.com/asset/ea390c90cff76681/build/northstar/js/Northstar.load.js",
+        "mime": "application/javascript; charset=utf-8",
+        "aliases": [],
+    },
+    "Northstar.min.js": {
+        "url": "https://webasset-akm.imvu.com/asset/22d252161437cacd/build/northstar/js/Northstar.min.js",
+        "mime": "application/javascript; charset=utf-8",
+        "aliases": ["Northstar.min_2.js"],
+    },
+    "northstar_api.min.js": {
+        "url": "https://webasset-akm.imvu.com/asset/9174b1e5cc2a5f5a/build/northstar/js/northstar_api.min.js",
+        "mime": "application/javascript; charset=utf-8",
+        "aliases": [],
+    },
+    "northstar_api.wasm": {
+        "url": "https://webasset-akm.imvu.com/asset/053be9e4e27e690c/build/northstar/js/northstar_api.wasm",
+        "mime": "application/wasm",
+        "aliases": [],
+    },
+}
 
 
-def make_app_icon() -> QIcon:
-    ico_file = APP_DIR / "imvu.ico"
-    if ico_file.exists():
-        return QIcon(str(ico_file))
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    pt = QPainter(pm)
-    pt.setRenderHint(QPainter.Antialiasing)
-    pt.setPen(Qt.NoPen)
-    pt.setBrush(QColor("#1c1f2b"))
-    pt.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14)
-    pt.setBrush(QColor("#c93cd0"))
-    pt.drawRoundedRect(QRectF(12, 14, 40, 28), 12, 12)
-    path = QPainterPath()
-    path.moveTo(22, 40)
-    path.lineTo(22, 50)
-    path.lineTo(32, 40)
-    pt.drawPath(path)
-    pt.setBrush(QColor("#ffffff"))
-    for x in (22, 30, 38):
-        pt.drawEllipse(QRectF(x, 25, 5, 5))
-    pt.end()
-    return QIcon(pm)
+def get_local_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
 
 
+def _safe_float(v, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except Exception:
+        return default
 
-B64_RE = re.compile(r'^[A-Za-z0-9+/]+={0,2}$')
 
-
-def decode_b64_fields(d):
-    if isinstance(d, dict):
-        for k in list(d.keys()):
-            v = d[k]
-            if isinstance(v, str):
-                if len(v) > 4 and len(v) % 4 == 0 and B64_RE.match(v):
-                    try:
-                        decoded = base64.b64decode(v).decode('utf-8')
-                        try:
-                            d[k] = json.loads(decoded)
-                        except Exception:
-                            d[k] = decoded
-                    except Exception:
-                        pass
-            elif isinstance(v, (dict, list)):
-                decode_b64_fields(v)
-    elif isinstance(d, list):
-        for i in range(len(d)):
-            v = d[i]
-            if isinstance(v, str):
-                if len(v) > 4 and len(v) % 4 == 0 and B64_RE.match(v):
-                    try:
-                        decoded = base64.b64decode(v).decode('utf-8')
-                        try:
-                            d[i] = json.loads(decoded)
-                        except Exception:
-                            d[i] = decoded
-                    except Exception:
-                        pass
-            elif isinstance(v, (dict, list)):
-                decode_b64_fields(v)
+def _safe_int(v, default: int = 0) -> int:
+    try:
+        return int(v)
+    except Exception:
+        return default
 
 
 def parse_room_id(text: str) -> str | None:
     text = (text or "").strip().replace(" ", "")
-    m = re.search(r'room-(\d+-\d+)', text)
+    m = re.search(r"room-(\d+-\d+)", text)
     if m:
         return m.group(1)
-    if re.match(r'^\d+-\d+$', text):
+    if re.match(r"^\d+-\d+$", text):
         return text
     return None
 
 
+def parse_product_ids(text: str) -> list[str]:
+    pids: list[str] = []
+    for token in re.split(r"[\s,;]+", (text or "").strip()):
+        if not token:
+            continue
+        m = (
+            re.search(r"products_id=(\d+)", token)
+            or re.search(r"product[-/](\d+)", token)
+            or re.match(r"^(\d+)$", token)
+        )
+        if m and m.group(1) not in pids:
+            pids.append(m.group(1))
+    return pids
 
-class ImvuBot(QObject):
-    sig_log = Signal(str, str)
-    sig_chat = Signal(str, str)
-    sig_auth = Signal(str, str)
-    sig_part_clear = Signal()
-    sig_part_add = Signal(str, str, str, str)
-    sig_part_remove = Signal(str)
-    sig_part_update = Signal(str, str, str, str)
-    sig_state = Signal(bool, str)
 
-    def __init__(self, config: dict | None = None):
-        super().__init__()
-        self.config = config
-        self.ws = None
-        self.op_id = 0
-        self.is_connected = False
-        self.is_running = True
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.target_imq_queue: str | None = None
-        self.target_chat_id: str | None = None
-        self.user_cache: dict[str, str] = {}
-
-    def get_next_op_id(self) -> int:
-        self.op_id += 1
-        return self.op_id
-
-    def api_headers(self, extra: dict | None = None) -> dict:
-        h = {
-            "Cookie": self.config.get(
-                "cookies", f"osCsid={self.config.get('osCsid', '')}"),
-            "X-Imvu-Application": "next_desktop/1",
-            "X-Imvu-Sauce": self.config.get("sauce", ""),
-            "User-Agent": self.config.get("user_agent", DEFAULT_UA),
-        }
-        if extra:
-            h.update(extra)
-        return h
-
-    def _download_image_b64(self, url: str) -> str:
-        if not url or not self.config:
-            return ""
-        try:
-            res = requests.get(url, headers=self.api_headers(
-                {"Referer": "https://www.imvu.com/"}),
-                allow_redirects=False, timeout=15)
-            if res.status_code == 302 and 'Location' in res.headers:
-                res2 = requests.get(res.headers['Location'],
-                                    headers=self.api_headers(), timeout=15)
-                if res2.status_code == 200:
-                    return base64.b64encode(res2.content).decode('utf-8')
-            elif res.status_code == 200:
-                return base64.b64encode(res.content).decode('utf-8')
-        except Exception:
-            pass
-        return ""
-
-    def _fetch_user_info_sync(self, user_id: str) -> str:
-        if not self.config:
-            return f"ID:{user_id}||"
-        headers = self.api_headers(
-            {"Accept": "application/json; charset=utf-8"})
-        p_url = (f"https://api.imvu.com/chat/chat-{self.target_chat_id}"
-                 f"/participants/user-{user_id}")
-        try:
-            response = requests.get(p_url, headers=headers, timeout=5)
-            if response.status_code == 200:
-                data = response.json()
-                denorm = data.get("denormalized", {})
-                if p_url in denorm:
-                    p_data = denorm[p_url].get("data", {})
-                    look_img = p_data.get("look_image", "")
-                    u_url = denorm[p_url].get("relations", {}).get("ref", "")
-                    if u_url and u_url in denorm:
-                        u_data = denorm[u_url].get("data", {})
-                        uname = u_data.get("username", f"ID:{user_id}")
-                        dname = u_data.get("display_name", "")
-                        img_b64 = self._download_image_b64(look_img)
-                        return f"{uname}|{dname}|{img_b64}"
-        except Exception:
-            pass
-        u_url_api = f"https://api.imvu.com/user/user-{user_id}"
-        try:
-            response = requests.get(u_url_api, headers=headers, timeout=5)
-            if response.status_code == 200:
-                data = response.json()
-                denorm = data.get("denormalized", {})
-                if u_url_api in denorm:
-                    u_data = denorm[u_url_api].get("data", {})
-                    uname = u_data.get("username", f"ID:{user_id}")
-                    dname = u_data.get("display_name", "")
-                    img_b64 = self._download_image_b64(
-                        u_data.get("avatar_image", ""))
-                    return f"{uname}|{dname}|{img_b64}"
-        except Exception:
-            pass
-        return f"ID:{user_id}||"
-
-    async def get_user_info(self, user_id: str) -> str:
-        if user_id in self.user_cache:
-            return self.user_cache[user_id]
-        info = await asyncio.to_thread(self._fetch_user_info_sync, user_id)
-        self.user_cache[user_id] = info
-        return info
-
-    def join_room_api(self) -> str | None:
-        if not self.config:
-            self.sig_chat.emit("error", "Нет config.json. Сначала авторизуйтесь.")
-            return None
-        self.sig_chat.emit("system", "Выполняю REST API вход в комнату…")
-        try:
-            headers = self.api_headers({
-                "Content-Type": "application/json; charset=UTF-8",
-                "Accept": "application/json; charset=utf-8",
-                "Origin": "https://www.imvu.com",
-                "Referer": (f"https://www.imvu.com/next/chat/"
-                            f"room-{self.target_chat_id}/")})
-            post_url = (f"https://api.imvu.com/chat/chat-{self.target_chat_id}"
-                        f"/participants")
-            response = requests.post(post_url, headers=headers, json={},
-                                     timeout=10)
-            if response.status_code not in [200, 201]:
-                self.sig_chat.emit("error",
-                                   f"Ошибка входа: {response.text[:200]}")
-                return None
-            get_url = f"https://api.imvu.com/chat/chat-{self.target_chat_id}"
-            get_response = requests.get(get_url, headers=headers, timeout=10)
-            if get_response.status_code == 200:
-                data = get_response.json()
-                chat_data = data.get("denormalized", {}).get(get_url, {})
-                imq_queue = chat_data.get("data", {}).get("imq_queue")
-                if imq_queue:
-                    return imq_queue
-        except Exception as e:
-            self.sig_chat.emit("error", f"Исключение при REST запросе: {e}")
+def load_config() -> dict | None:
+    if not CONFIG_PATH.exists():
+        return None
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
         return None
 
-    def fetch_participants_sync(self) -> list[str]:
-        if not self.config:
-            return []
-        try:
-            headers = self.api_headers(
-                {"Accept": "application/json; charset=utf-8",
-                 "Origin": "https://www.imvu.com"})
-            url = (f"https://api.imvu.com/chat/chat-{self.target_chat_id}"
-                   f"/participants")
-            res = requests.get(url, headers=headers, timeout=10)
-            if res.status_code == 200:
-                data = res.json()
-                denorm = data.get("denormalized", {})
-                if url not in denorm:
-                    return []
-                items = denorm[url].get("data", {}).get("items", [])
-                results = []
-                for p_url in items:
-                    if p_url not in denorm:
-                        continue
-                    p_data = denorm[p_url].get("data", {})
-                    look_img = p_data.get("look_image", "")
-                    u_url = denorm[p_url].get("relations", {}).get("ref", "")
-                    if u_url not in denorm:
-                        continue
-                    u_data = denorm[u_url].get("data", {})
-                    uname = u_data.get("username", "Unknown")
-                    dname = u_data.get("display_name", "")
-                    m = re.search(r'user-(\d+)', u_url)
-                    if m:
-                        uid = m.group(1)
-                        img_b64 = self._download_image_b64(look_img)
-                        self.user_cache[uid] = f"{uname}|{dname}|{img_b64}"
-                        results.append(f"{uid}|{uname}|{dname}|{img_b64}")
-                return results
-        except Exception:
-            pass
+
+def save_config(cfg: dict):
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_local_outfits() -> list[dict]:
+    if not OUTFITS_PATH.exists():
+        return []
+    try:
+        data = json.loads(OUTFITS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
         return []
 
-    async def fetch_participants(self):
-        self.sig_part_clear.emit()
-        for user_str in await asyncio.to_thread(self.fetch_participants_sync):
-            uid, uname, dname, img = (user_str.split("|") + ["", "", ""])[:4]
-            self.sig_part_add.emit(uid, uname, dname, img)
 
-    async def send_presence_keepalive(self):
-        if not self.config:
-            return
-        headers = self.api_headers({
-            "Content-Type": "application/json; charset=UTF-8",
-            "Accept": "application/json; charset=utf-8",
-            "Origin": "https://www.imvu.com",
-            "Referer": (f"https://www.imvu.com/next/chat/"
-                        f"room-{self.target_chat_id}/")})
-        post_url = (f"https://api.imvu.com/chat/chat-{self.target_chat_id}"
-                    f"/participants/user-{self.config['user_id']}")
-        while self.is_running:
-            await asyncio.sleep(10)
-            if self.is_connected:
-                try:
-                    await asyncio.to_thread(requests.post, post_url,
-                                            headers=headers, json={}, timeout=10)
-                except Exception:
-                    pass
+def save_local_outfits(items: list[dict]):
+    OUTFITS_PATH.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    async def send_json(self, data: dict):
-        if self.ws:
-            try:
-                await self.ws.send(json.dumps(data))
-                self._log_packet("OUT", data)
-            except Exception:
-                pass
 
-    def _log_packet(self, prefix: str, data):
-        try:
-            debug_data = copy.deepcopy(data) if isinstance(data, dict) else {}
-            decode_b64_fields(debug_data)
-            self.sig_log.emit(prefix, json.dumps(
-                debug_data, separators=(',', ':'), ensure_ascii=False))
-        except Exception:
-            self.sig_log.emit(prefix, str(data))
-
-    async def connect_ws(self) -> bool:
-        if not self.config:
-            return False
-        headers = {"Origin": "https://www.imvu.com",
-                   "User-Agent": self.config.get("user_agent", DEFAULT_UA)}
-        try:
-            try:
-                self.ws = await websockets.connect(
-                    self.config["imq_endpoint"],
-                    additional_headers=headers, ping_interval=None)
-            except TypeError:
-                self.ws = await websockets.connect(
-                    self.config["imq_endpoint"],
-                    extra_headers=headers, ping_interval=None)
-            return True
-        except Exception as e:
-            self.sig_chat.emit("error", f"WebSocket: {e}")
-            return False
-
-    async def send_connect(self):
-        if not self.config:
-            return
-        encoded = base64.b64encode(
-            self.config['osCsid'].encode('utf-8')).decode('utf-8')
-        await self.send_json({
-            "record": "msg_c2g_connect",
-            "user_id": str(self.config["user_id"]),
-            "cookie": encoded,
-            "metadata": [
-                {"record": "metadata", "key": "app", "value": "aW12dV9uZXh0"},
-                {"record": "metadata", "key": "platform_type", "value": "Ymln"}],
-            "op_id": 0})
-
-    async def open_floodgates(self):
-        await self.send_json({"record": "msg_c2g_open_floodgates"})
-
-    async def subscribe_to_chat(self, queue_name: str):
-        await self.send_json({
-            "record": "msg_c2g_subscribe",
-            "queues_with_results": [{"record": "subscription",
-                                     "name": queue_name,
-                                     "op_id": self.get_next_op_id()}]})
-        self.sig_chat.emit("system", f"Подписка на очередь: {queue_name}")
-
-    async def unsubscribe_from_queue(self, queue_name: str):
-        if queue_name:
-            await self.send_json({"record": "msg_c2g_unsubscribe",
-                                  "queues": [queue_name]})
-            self.sig_chat.emit("system", f"Отписка от очереди: {queue_name}")
-
-    async def unsubscribe_chat(self):
-        if self.target_imq_queue:
-            await self.send_json({
-                "record": "msg_c2g_unsubscribe",
-                "queues": [self.target_imq_queue,
-                           f"inv:/chat/chat-{self.target_chat_id}"]})
-            self.sig_part_clear.emit()
-            try:
-                headers = {"Cookie": self.config.get(
-                    "cookies", f"osCsid={self.config['osCsid']}"),
-                    "X-Imvu-Sauce": self.config["sauce"]}
-                del_url = (f"https://api.imvu.com/chat/chat-"
-                           f"{self.target_chat_id}/participants/"
-                           f"user-{self.config['user_id']}")
-                await asyncio.to_thread(requests.delete, del_url,
-                                        headers=headers, timeout=5)
-            except Exception:
-                pass
-
-    async def send_system_msg(self, text: str):
-        chat_id = self.target_imq_queue.split("/")[-1]
-        payload = {"chatId": chat_id, "message": text, "to": 0,
-                   "userId": self.config["user_id"]}
-        payload_b64 = base64.b64encode(json.dumps(
-            payload, separators=(',', ':')).encode('utf-8')).decode('utf-8')
-        await self.send_json({"record": "msg_c2g_send_message",
-                              "queue": self.target_imq_queue,
-                              "mount": "messages", "message": payload_b64,
-                              "op_id": self.get_next_op_id()})
-
-    async def send_chat_message(self, text: str):
-        if not self.is_connected or not self.target_imq_queue:
-            self.sig_chat.emit("error", "Нельзя отправить: нет подключения.")
-            return
-        await self.send_system_msg(text)
-        self.sig_chat.emit("self", text)
-
-    async def spawn_avatar(self):
-        await self.send_system_msg("*imvu:isPureUser")
-        await asyncio.sleep(0.2)
-        await self.send_system_msg(
-            f"*msg SeatAssignment 0 {self.config['user_id']} 0 0")
-
-    async def send_ping(self):
-        while self.is_running:
-            await asyncio.sleep(10)
-            if self.is_connected:
-                await self.send_json({"record": "msg_c2g_ping"})
-
-    async def spy_room(self, target_chat_id: str):
-        self.sig_chat.emit("system",
-                           f"Шпионаж: получаю ID очереди комнаты {target_chat_id}…")
-        if not self.is_connected:
-            self.sig_chat.emit("error",
-                               "Бот не подключен. Сначала войдите в любую комнату.")
-            return
-        headers = self.api_headers(
-            {"Accept": "application/json; charset=utf-8",
-             "Origin": "https://www.imvu.com"})
-        url = f"https://api.imvu.com/chat/chat-{target_chat_id}"
-        res = await asyncio.to_thread(requests.get, url, headers=headers,
-                                      timeout=10)
-        if res.status_code == 200:
-            data = res.json()
-            chat_data = data.get("denormalized", {}).get(url, {})
-            imq_queue = chat_data.get("data", {}).get("imq_queue")
-            if not imq_queue:
-                self.sig_chat.emit("error", "Не удалось найти imq_queue.")
-                return
-            self.sig_chat.emit("system",
-                               f"Найдена очередь: {imq_queue}. Подписываюсь…")
-            await self.subscribe_to_chat(imq_queue)
-            await self.subscribe_to_chat(f"inv:/chat/chat-{target_chat_id}")
-            chat_id = imq_queue.split("/")[-1]
-            payload1 = {"chatId": chat_id, "message": "*imvu:isPureUser",
-                        "to": 0, "userId": self.config["user_id"]}
-            b64_1 = base64.b64encode(json.dumps(
-                payload1, separators=(',', ':')).encode()).decode()
-            await self.send_json({"record": "msg_c2g_send_message",
-                                  "queue": imq_queue, "mount": "messages",
-                                  "message": b64_1,
-                                  "op_id": self.get_next_op_id()})
-            await asyncio.sleep(0.5)
-            payload2 = {"chatId": chat_id,
-                        "message": f"*msg SeatAssignment 0 "
-                                   f"{self.config['user_id']} 1 0",
-                        "to": 0, "userId": self.config["user_id"]}
-            b64_2 = base64.b64encode(json.dumps(
-                payload2, separators=(',', ':')).encode()).decode()
-            await self.send_json({"record": "msg_c2g_send_message",
-                                  "queue": imq_queue, "mount": "messages",
-                                  "message": b64_2,
-                                  "op_id": self.get_next_op_id()})
-            self.sig_chat.emit("system",
-                               f"Шпионаж активирован! Слушаю комнату "
-                               f"{target_chat_id}…")
-        else:
-            self.sig_chat.emit("error", f"Ошибка API: {res.status_code}")
-
-    async def test_api_request(self, url: str):
-        self.sig_chat.emit("system", f"Тестовый API запрос: {url}")
-        if not self.config:
-            self.sig_chat.emit("error", "Нет авторизации (config.json).")
-            return
-        headers = self.api_headers(
-            {"Accept": "application/json; charset=utf-8",
-             "Origin": "https://www.imvu.com"})
-        try:
-            res = await asyncio.to_thread(requests.get, url,
-                                          headers=headers, timeout=10)
-            self.sig_chat.emit("system", f"Статус: {res.status_code}")
-            text = res.text
-            for i in range(0, min(len(text), 1500), 500):
-                self.sig_chat.emit("node", text[i:i + 500])
-        except Exception as e:
-            self.sig_chat.emit("error", f"Ошибка запроса: {e}")
-
-    async def message_handler(self, message_str: str):
-        try:
-            data = json.loads(message_str)
-        except Exception:
-            return
-        self._log_packet("IN", data)
-        record = data.get("record")
-
-        if record == "msg_g2c_result":
-            if data.get("op_id") == 0 and data.get("status") == 0:
-                self.is_connected = True
-                self.sig_state.emit(True, str(self.target_chat_id))
-                await self.open_floodgates()
-                await self.subscribe_to_chat(self.target_imq_queue)
-                await self.subscribe_to_chat(
-                    f"inv:/chat/chat-{self.target_chat_id}")
-                await self.spawn_avatar()
-                await self.fetch_participants()
-                self.sig_chat.emit("system",
-                                   "Успешный вход в комнату! Ожидание сообщений…")
-
-        elif record == "msg_g2c_send_message":
-            mount = data.get("mount")
-            encoded = data.get("message", "")
-            if not encoded:
-                return
-            try:
-                decoded = base64.b64decode(encoded).decode('utf-8')
-            except Exception:
-                decoded = encoded if isinstance(encoded, str) else json.dumps(encoded)
-
-            if mount == "messages":
-                try:
-                    payload = json.loads(decoded)
-                    sender_id = str(payload.get('userId', 'Неизвестно'))
-                    text = payload.get('message', '')
-                    if not text.startswith("*") and \
-                            sender_id != self.config.get("user_id"):
-                        info = await self.get_user_info(sender_id)
-                        parts = info.split("|")
-                        uname = parts[0]
-                        dname = parts[1] if len(parts) > 1 else ""
-                        who = f"{uname} ({dname})" if dname else uname
-                        self.sig_chat.emit("chat", f"{who}|{text}")
-                except Exception:
-                    pass
-
-            elif mount == "edge:participants":
-                try:
-                    payload = json.loads(decoded)
-                    action = payload.get("action")
-                    objects = payload.get("objects", [])
-                    if not objects:
-                        return
-                    m = (re.search(r'participants/user-(\d+)', objects[0])
-                         or re.search(r'/user/user-(\d+)', objects[0]))
-                    if not m:
-                        return
-                    user_id = m.group(1)
-                    if action == "created":
-                        info = await self.get_user_info(user_id)
-                        p = info.split("|")
-                        uname = p[0]
-                        dname = p[1] if len(p) > 1 else ""
-                        img = p[2] if len(p) > 2 else ""
-                        who = f"{uname} ({dname})" if dname else uname
-                        self.sig_chat.emit("enter", f"➡ {who} вошёл в комнату.")
-                        self.sig_part_add.emit(user_id, uname, dname, img)
-                    elif action == "deleted":
-                        info = self.user_cache.get(user_id,
-                                                   f"ID:{user_id}||")
-                        p = info.split("|")
-                        who = p[0]
-                        if len(p) > 1 and p[1]:
-                            who = f"{p[0]} ({p[1]})"
-                        self.sig_chat.emit("leave", f"⬅ {who} покинул комнату.")
-                        self.sig_part_remove.emit(user_id)
-                    elif action == "updated":
-                        self.user_cache.pop(user_id, None)
-                        info = await self.get_user_info(user_id)
-                        p = info.split("|")
-                        uname = p[0]
-                        dname = p[1] if len(p) > 1 else ""
-                        img = p[2] if len(p) > 2 else ""
-                        who = f"{uname} ({dname})" if dname else uname
-                        self.sig_chat.emit("update", f"🔄 {who} обновил образ.")
-                        self.sig_part_update.emit(user_id, uname, dname, img)
-                except Exception:
-                    pass
-
-            elif mount == "node":
-                try:
-                    payload = json.loads(decoded) \
-                        if not isinstance(decoded, dict) else decoded
-                    self.sig_chat.emit("node", str(payload))
-                except Exception:
-                    pass
-
-    async def listen(self):
-        try:
-            async for message in self.ws:
-                if not self.is_running:
-                    break
-                await self.message_handler(message)
-        except Exception:
-            pass
-
-    async def run(self, target_chat_id: str):
-        self.target_chat_id = target_chat_id
-        self.loop = asyncio.get_running_loop()
-
-        self.target_imq_queue = self.join_room_api()
-        if not self.target_imq_queue:
-            return False
-
-        while self.is_running:
-            try:
-                if not await self.connect_ws():
-                    break
-                await self.send_connect()
-                listen_task = asyncio.create_task(self.listen())
-                ping_task = asyncio.create_task(self.send_ping())
-                keep_task = asyncio.create_task(self.send_presence_keepalive())
-                done, pending = await asyncio.wait(
-                    {listen_task, ping_task, keep_task},
-                    return_when=asyncio.FIRST_COMPLETED)
-                for t in pending:
-                    t.cancel()
-                if not self.is_running:
-                    break
-                self.is_connected = False
-                self.sig_state.emit(False, str(self.target_chat_id))
-                self.sig_chat.emit("system", "Переподключение через 5 сек…")
-                await asyncio.sleep(5)
-            except Exception as e:
-                self.sig_chat.emit("error", f"Фатальная ошибка: {e}")
-                await asyncio.sleep(5)
-
-        if self.ws:
-            try:
-                await self.ws.close()
-            except Exception:
-                pass
-        self.sig_state.emit(False, str(self.target_chat_id))
-        return True
-
+def build_api_headers(config: dict | None, extra: dict | None = None) -> dict:
+    cfg = config or {}
+    h = {
+        "Cookie": cfg.get("cookies", f"osCsid={cfg.get('osCsid', '')}"),
+        "X-Imvu-Application": "next_desktop/1",
+        "X-Imvu-Sauce": cfg.get("sauce", ""),
+        "User-Agent": cfg.get("user_agent", DEFAULT_UA),
+    }
+    if extra:
+        h.update(extra)
+    return h
 
 
 def sync_login(username: str, password: str, twofa: str | None = None):
@@ -747,684 +169,2228 @@ def sync_login(username: str, password: str, twofa: str | None = None):
         "Referer": "https://secure.imvu.com/",
         "User-Agent": DEFAULT_UA,
     }
-    payload = {"username": username, "password": password,
-               "gdpr_cookie_acceptance": False}
+    payload = {"username": username, "password": password, "gdpr_cookie_acceptance": False}
     if twofa:
         payload["2fa_code"] = twofa
         payload["remember_device"] = True
 
     try:
         session = requests.Session()
-        response = session.post(url, headers=headers, json=payload, timeout=10)
-        data = response.json()
-
-        if response.status_code == 202 and data.get("error") == "LOGIN-017" \
-                and not twofa:
-            email = data.get("details", {}).get("email_address", "вашу почту")
-            return ("need2fa",
-                    f"Требуется код безопасности. Отправлен на: {email}", None)
-
-        if response.status_code in [200, 201]:
-            denorm_key = list(data["denormalized"].keys())[0]
-            session_data = data["denormalized"][denorm_key]["data"]
-            sauce = session_data.get("sauce")
-            user_url = session_data.get("user", {}).get("id", "")
+        res = session.post(url, headers=headers, json=payload, timeout=10)
+        data = res.json()
+        if res.status_code == 202 and data.get("error") == "LOGIN-017" and not twofa:
+            email = data.get("details", {}).get("email_address", "почту")
+            return ("need2fa", f"Код 2FA отправлен на {email}", None)
+        if res.status_code in (200, 201):
+            denorm_key = next(iter(data["denormalized"]))
+            sdata = data["denormalized"][denorm_key]["data"]
+            sauce = sdata.get("sauce")
+            user_url = sdata.get("user", {}).get("id", "")
             user_id = user_url.split("cid/")[-1] if "cid/" in user_url else None
-            osCsid = session.cookies.get("osCsid")
-            if sauce and user_id and osCsid:
-                cookies = "; ".join(
-                    f"{k}={v}" for k, v in session.cookies.items())
-                config = {
-                    "user_id": user_id, "sauce": sauce, "osCsid": osCsid,
+            oscsid = session.cookies.get("osCsid")
+            if sauce and user_id and oscsid:
+                cookies = "; ".join(f"{k}={v}" for k, v in session.cookies.items())
+                cfg = {
+                    "user_id": user_id,
+                    "sauce": sauce,
+                    "osCsid": oscsid,
                     "cookies": cookies,
                     "imq_endpoint": IMQ_ENDPOINT,
-                    "imq_cookie_b64": base64.b64encode(
-                        osCsid.encode()).decode(),
-                    "user_queue": f"inv:/user/user-{user_id}",
-                    "user_agent": headers["User-Agent"],
+                    "user_agent": DEFAULT_UA,
                 }
-                return ("ok",
-                        f"Авторизация успешна! User ID: {user_id}", config)
-            return ("fail", "Не удалось извлечь данные из ответа сервера.",
-                    None)
-        return ("fail",
-                f"Ошибка HTTP {response.status_code}: "
-                f"{data.get('message', response.text[:150])}", None)
+                return ("ok", f"Вход выполнен (ID: {user_id})", cfg)
+            return ("fail", "Не удалось извлечь данные сессии.", None)
+        return ("fail", f"HTTP {res.status_code}: {data.get('message', res.text[:120])}", None)
     except Exception as e:
-        return ("fail", f"Исключение при авторизации: {e}", None)
+        return ("fail", f"Ошибка авторизации: {e}", None)
 
 
-def load_config() -> dict | None:
-    if not CONFIG_PATH.exists():
-        return None
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
-
-
-def save_config(cfg: dict):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=4, ensure_ascii=False)
-
-
-
-class BotController(QObject):
-    sig_chat = Signal(str, str)
-    sig_auth = Signal(str, str)
-    sig_log = Signal(str, str)
-    sig_part_clear = Signal()
-    sig_part_add = Signal(str, str, str, str)
-    sig_part_remove = Signal(str)
-    sig_part_update = Signal(str, str, str, str)
-    sig_state = Signal(bool, str)
-
+class AppState:
     def __init__(self):
-        super().__init__()
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.thread: threading.Thread | None = None
-        self.bot: ImvuBot | None = None
+        self._lock = threading.Lock()
+        self.connected = False
+        self.room_id = ""
+        self.last_room = ""
+        self.user_id = ""
+        self.auth_status = ""
+        self.chat_history: deque[dict] = deque(maxlen=300)
+        self.participants: dict[str, dict] = {}
+        self._clients: set[queue.Queue] = set()
 
-    def ensure_loop(self):
-        if self.loop and self.thread and self.thread.is_alive():
-            return
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever,
-                                       daemon=True, name="bot-asyncio")
-        self.thread.start()
-
-    def _schedule(self, coro):
-        self.ensure_loop()
-        return asyncio.run_coroutine_threadsafe(coro, self.loop)
-
-    def _attach(self, bot: ImvuBot):
-        bot.sig_chat.connect(self.sig_chat.emit)
-        bot.sig_auth.connect(self.sig_auth.emit)
-        bot.sig_log.connect(self.sig_log.emit)
-        bot.sig_part_clear.connect(self.sig_part_clear.emit)
-        bot.sig_part_add.connect(self.sig_part_add.emit)
-        bot.sig_part_remove.connect(self.sig_part_remove.emit)
-        bot.sig_part_update.connect(self.sig_part_update.emit)
-        bot.sig_state.connect(self.sig_state.emit)
-
-    def enter_room(self, room_id: str):
-        if self.bot and self.bot.is_running:
-            self.sig_chat.emit(
-                "error", "Сначала выйдите из текущей комнаты (кнопка «Выйти»).")
-            return
-        cfg = load_config()
-        if not cfg:
-            self.sig_chat.emit(
-                "error", "Нет config.json. Перейдите на вкладку «Авторизация».")
-            return
-        bot = ImvuBot(cfg)
-        self._attach(bot)
-        self.bot = bot
-        self.sig_chat.emit("system", f"Пытаюсь войти в комнату: {room_id}…")
-        self._schedule(bot.run(room_id))
-
-    def leave_room(self):
-        bot = self.bot
-        if not bot or not bot.is_running:
-            return
-        self.sig_chat.emit("system", "Покидаю комнату…")
-        if bot.loop:
-            try:
-                fut = asyncio.run_coroutine_threadsafe(
-                    bot.unsubscribe_chat(), bot.loop)
-                fut.result(timeout=3)
-            except Exception:
-                pass
-        bot.is_running = False
-        if bot.ws and bot.loop:
-            try:
-                asyncio.run_coroutine_threadsafe(bot.ws.close(), bot.loop)
-            except Exception:
-                pass
-        self.bot = None
-        self.sig_state.emit(False, "")
-
-    def send_message(self, text: str):
-        if self.bot and self.bot.is_connected:
-            self._schedule(self.bot.send_chat_message(text))
-        else:
-            self.sig_chat.emit("error", "Бот не подключен — войдите в комнату.")
-
-    def subscribe(self, queue: str):
-        if self.bot and self.bot.is_connected:
-            self._schedule(self.bot.subscribe_to_chat(queue))
-        else:
-            self.sig_chat.emit("error", "Бот не подключен. Сначала войдите в комнату.")
-
-    def unsubscribe(self, queue: str):
-        if self.bot and self.bot.is_connected:
-            self._schedule(self.bot.unsubscribe_from_queue(queue))
-        else:
-            self.sig_chat.emit("error", "Бот не подключен. Сначала войдите в комнату.")
-
-    def spy_room(self, room_id: str):
-        if self.bot and self.bot.is_connected:
-            self._schedule(self.bot.spy_room(room_id))
-        else:
-            self.sig_chat.emit("error", "Бот не подключен. Сначала войдите в комнату.")
-
-    def test_api(self, url: str):
-        target = self.bot if (self.bot and self.bot.config) else \
-            ImvuBot(load_config())
-        if target.config:
-            self._attach(target)
-            self._schedule(target.test_api_request(url))
-        else:
-            self.sig_chat.emit("error", "Нет авторизации (config.json).")
-
-    def login(self, username: str, password: str, twofa: str = ""):
-        def _worker():
-            kind, msg, cfg = sync_login(
-                username, password, twofa or None)
-            if cfg:
-                save_config(cfg)
-            self.sig_auth.emit(kind, msg)
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def shutdown(self):
-        self.leave_room()
-        if self.loop:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-
-
-CHAT_COLORS = {
-    "system": "#9aa0b5",
-    "chat":   "#e6e8f0",
-    "self":   "#3ddc84",
-    "error":  "#f4547c",
-    "enter":  "#3ddc84",
-    "leave":  "#f0a45c",
-    "update": "#d7b15c",
-    "node":   "#8f95a8",
-}
-
-
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.settings = QSettings("SingleFileApps", "ImvuChatBot")
-        self.controller = BotController()
-        self.participants: dict[str, QListWidgetItem] = {}
-
-        self.setWindowTitle("IMVU Chat Bot")
-        self.setWindowIcon(make_app_icon())
-        self.resize(880, 640)
-        self.setMinimumSize(720, 520)
-        geo = self.settings.value("geometry")
-        if geo is not None:
-            try:
-                self.restoreGeometry(geo)
-            except Exception:
-                pass
-
-        self._build_tabs()
-        self._build_statusbar()
-        self._connect_controller()
-        self._build_shortcuts()
-
-        self.leave_btn.setEnabled(False)
         cfg = load_config()
         if cfg:
-            self.auth_status.setText(
-                f"Загружен config.json (user_id: {cfg.get('user_id')}). "
-                f"Можно входить в комнату.")
-            self.user_label.setText(f"ID: {cfg.get('user_id')}")
+            self.user_id = str(cfg.get("user_id", ""))
+            self.auth_status = f"Авторизован (ID: {self.user_id})"
         else:
-            self.auth_status.setText(
-                "config.json не найден — авторизуйтесь на вкладке «Авторизация».")
+            self.auth_status = "Не авторизован"
 
-    def _build_tabs(self):
-        self.tabs = QTabWidget()
-        self.setCentralWidget(self.tabs)
-        self._build_chat_tab()
-        self._build_participants_tab()
-        self._build_debug_tab()
-        self._build_auth_tab()
+    def _broadcast(self, event: str, payload: dict):
+        with self._lock:
+            clients = list(self._clients)
+        for q in clients:
+            try:
+                q.put_nowait((event, payload))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait((event, payload))
+                except Exception:
+                    pass
 
-    def _build_chat_tab(self):
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=200)
+        with self._lock:
+            self._clients.add(q)
+        return q
 
-        room_row = QHBoxLayout()
-        room_row.setSpacing(8)
-        self.room_input = QLineEdit()
-        self.room_input.setPlaceholderText(
-            "Вставьте ссылку или ID комнаты (111111-1111)…")
-        last = self.settings.value("last_room", "")
-        if last:
-            self.room_input.setText(str(last))
-        self.room_input.returnPressed.connect(self.enter_room)
-        self.enter_btn = QPushButton("Войти")
-        self.enter_btn.setProperty("variant", "primary")
-        self.enter_btn.clicked.connect(self.enter_room)
-        self.leave_btn = QPushButton("Выйти")
-        self.leave_btn.setProperty("variant", "danger")
-        self.leave_btn.clicked.connect(self.controller.leave_room)
-        room_row.addWidget(self.room_input, 1)
-        room_row.addWidget(self.enter_btn)
-        room_row.addWidget(self.leave_btn)
-        lay.addLayout(room_row)
+    def unsubscribe(self, q: queue.Queue):
+        with self._lock:
+            self._clients.discard(q)
 
-        self.chat_view = QTextEdit()
-        self.chat_view.setReadOnly(True)
-        self.chat_view.setPlaceholderText(
-            "Здесь появятся сообщения комнаты…")
-        lay.addWidget(self.chat_view, 1)
+    def add_chat(self, kind: str, text: str):
+        item = {"ts": datetime.now().strftime("%H:%M"), "kind": kind, "text": text}
+        with self._lock:
+            self.chat_history.append(item)
+        self._broadcast("chat", item)
 
-        self.chat_input = QLineEdit()
-        self.chat_input.setPlaceholderText(
-            "Сообщение… (или команда: test_api / subscribe / unsubscribe / spy_room)")
-        self.chat_input.returnPressed.connect(self.send_chat)
-        lay.addWidget(self.chat_input)
+    def set_auth(self, kind: str, message: str, user_id: str | None = None):
+        with self._lock:
+            self.auth_status = message
+            if user_id is not None:
+                self.user_id = user_id
+            uid = self.user_id
+        self._broadcast("auth", {"kind": kind, "message": message, "user_id": uid})
 
-        hint = QLabel("Enter — отправить. Сообщение «*…» — системная команда IMVU.")
-        hint.setObjectName("Hint")
-        lay.addWidget(hint)
+    def set_state(self, connected: bool, room_id: str):
+        with self._lock:
+            self.connected = connected
+            self.room_id = room_id
+            if room_id:
+                self.last_room = room_id
+        self._broadcast("state", {"connected": connected, "room_id": room_id})
 
-        self.tabs.addTab(tab, "💬  Чат")
+    def part_clear(self):
+        with self._lock:
+            self.participants.clear()
+        self._broadcast("part_clear", {})
 
-    def _build_participants_tab(self):
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
-        self.part_list = QListWidget()
-        self.part_list.setIconSize(QSize(AVATAR_SIZE, AVATAR_SIZE))
-        self.part_list.setViewMode(QListWidget.IconMode)
-        self.part_list.setResizeMode(QListWidget.Adjust)
-        self.part_list.setMovement(QListWidget.Static)
-        self.part_list.setDragEnabled(False)
-        self.part_list.setGridSize(QSize(AVATAR_SIZE + 26, AVATAR_SIZE + 46))
-        self.part_list.setUniformItemSizes(True)
-        self.part_list.setSpacing(10)
-        self.part_list.setWordWrap(True)
-        lay.addWidget(self.part_list)
-        self.part_hint = QLabel("Участников: 0")
-        self.part_hint.setObjectName("Hint")
-        lay.addWidget(self.part_hint)
-        self.tabs.addTab(tab, "👥  Участники")
+    def part_upsert(self, rec: dict):
+        with self._lock:
+            self.participants[rec["uid"]] = rec
+        self._broadcast("part_upsert", rec)
 
-    def _build_debug_tab(self):
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
+    def part_remove(self, uid: str):
+        with self._lock:
+            self.participants.pop(uid, None)
+        self._broadcast("part_remove", {"uid": uid})
 
-        filter_row = QHBoxLayout()
-        self.debug_filter = QLineEdit()
-        self.debug_filter.setPlaceholderText(
-            "Фильтр пакетов (ID пользователя, «created», «messages»)…")
-        self.debug_filter.textChanged.connect(self._apply_debug_filter)
-        clear_btn = QPushButton("Очистить лог")
-        clear_btn.clicked.connect(self._clear_debug)
-        filter_row.addWidget(self.debug_filter, 1)
-        filter_row.addWidget(clear_btn)
-        lay.addLayout(filter_row)
+    def part_seat(self, uid: str, seat_furni_id: str, seat_number: int):
+        with self._lock:
+            if uid in self.participants:
+                self.participants[uid]["seat_furni_id"] = str(seat_furni_id)
+                self.participants[uid]["seat_number"] = int(seat_number)
+        self._broadcast("part_seat", {
+            "uid": uid,
+            "seat_furni_id": str(seat_furni_id),
+            "seat_number": int(seat_number),
+        })
 
-        sub_row = QHBoxLayout()
-        self.sub_input = QLineEdit()
-        self.sub_input.setPlaceholderText(
-            "Очередь (inv:/user/user-123) или ID комнаты (123-1)…")
-        self.sub_input.returnPressed.connect(self.subscribe_clicked)
-        b_sub = QPushButton("Подписаться")
-        b_sub.clicked.connect(self.subscribe_clicked)
-        b_unsub = QPushButton("Отписаться")
-        b_unsub.clicked.connect(self.unsubscribe_clicked)
-        b_spy = QPushButton("Шпионить за чатом")
-        b_spy.clicked.connect(self.spy_clicked)
-        sub_row.addWidget(self.sub_input, 1)
-        sub_row.addWidget(b_sub)
-        sub_row.addWidget(b_unsub)
-        sub_row.addWidget(b_spy)
-        lay.addLayout(sub_row)
+    def part_trigger(self, uid: str, trigger: str):
+        self._broadcast("part_trigger", {"uid": uid, "trigger": trigger})
 
-        splitter = QSplitter(Qt.Vertical)
-        self.packet_list = QListWidget()
-        self.packet_list.itemClicked.connect(self._packet_clicked)
-        self.packet_details = QTextEdit()
-        self.packet_details.setReadOnly(True)
-        self.packet_details.setProperty("mono", True)
-        self.packet_details.setPlaceholderText(
-            "Кликните по пакету, чтобы увидеть полный JSON…")
-        splitter.addWidget(self.packet_list)
-        splitter.addWidget(self.packet_details)
-        splitter.setSizes([320, 160])
-        lay.addWidget(splitter, 1)
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "connected": self.connected,
+                "room_id": self.room_id,
+                "last_room": self.last_room,
+                "user_id": self.user_id,
+                "auth_status": self.auth_status,
+                "chat_history": list(self.chat_history),
+                "participants": dict(self.participants),
+                "local_outfits": load_local_outfits(),
+            }
 
-        self.tabs.addTab(tab, "🛠  Дебаг")
 
-    def _build_auth_tab(self):
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
+class ImvuClient:
+    def __init__(self, state: AppState):
+        self.state = state
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.ws = None
+        self.op_id = 0
+        self.is_connected = False
+        self.is_running = False
+        self.config: dict | None = load_config()
+        self.target_chat_id: str | None = None
+        self.target_imq_queue: str | None = None
+        self.user_cache: dict[str, dict] = {}
+        self._run_task: asyncio.Future | None = None
 
-        panel = QFrame()
-        panel.setObjectName("Panel")
-        form_wrap = QVBoxLayout(panel)
-        form_wrap.setContentsMargins(18, 18, 18, 18)
-        form_wrap.setSpacing(10)
+    def _schedule(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
-        title = QLabel("Авторизация IMVU")
-        title.setObjectName("Big")
-        form_wrap.addWidget(title)
+    def _next_op(self) -> int:
+        self.op_id += 1
+        return self.op_id
 
-        form = QFormLayout()
-        form.setSpacing(10)
-        self.login_input = QLineEdit()
-        self.login_input.setPlaceholderText("Логин")
-        self.password_input = QLineEdit()
-        self.password_input.setPlaceholderText("Пароль")
-        self.password_input.setEchoMode(QLineEdit.Password)
-        self.twofa_input = QLineEdit()
-        self.twofa_input.setPlaceholderText("2FA код (оставьте пустым, если нет)")
-        form.addRow("Логин:", self.login_input)
-        form.addRow("Пароль:", self.password_input)
-        form.addRow("2FA:", self.twofa_input)
-        form_wrap.addLayout(form)
+    def headers(self, extra: dict | None = None) -> dict:
+        return build_api_headers(self.config, extra)
 
-        self.auth_btn = QPushButton("Авторизоваться")
-        self.auth_btn.setProperty("variant", "primary")
-        self.auth_btn.clicked.connect(self.auth_clicked)
-        self.password_input.returnPressed.connect(self.auth_clicked)
-        self.twofa_input.returnPressed.connect(self.auth_clicked)
-        form_wrap.addWidget(self.auth_btn)
-
-        self.auth_status = QLabel("Введите данные для авторизации")
-        self.auth_status.setWordWrap(True)
-        form_wrap.addWidget(self.auth_status)
-        lay.addWidget(panel)
-        lay.addStretch(1)
-
-        cfg_row = QHBoxLayout()
-        self.user_label = QLabel("Не авторизован")
-        self.user_label.setObjectName("Hint")
-        b_show_cfg = QPushButton("Показать config.json")
-        b_show_cfg.clicked.connect(self._show_config)
-        cfg_row.addWidget(self.user_label, 1)
-        cfg_row.addWidget(b_show_cfg)
-        lay.addLayout(cfg_row)
-
-        self.tabs.addTab(tab, "🔑  Авторизация")
-
-    def _build_statusbar(self):
-        self.lbl_state = QLabel("⚪  Не в комнате")
-        self.lbl_user = QLabel("")
-        sb = self.statusBar()
-        sb.addWidget(self.lbl_state, 0)
-        sb.addPermanentWidget(self.lbl_user)
-
-    def _connect_controller(self):
-        c = self.controller
-        c.sig_chat.connect(self.on_chat)
-        c.sig_auth.connect(self.on_auth)
-        c.sig_log.connect(self.on_packet)
-        c.sig_part_clear.connect(self.on_part_clear)
-        c.sig_part_add.connect(self.on_part_add)
-        c.sig_part_remove.connect(self.on_part_remove)
-        c.sig_part_update.connect(self.on_part_update)
-        c.sig_state.connect(self.on_state)
-
-    def _build_shortcuts(self):
-        for i in range(4):
-            sc = QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self)
-            idx = i
-            sc.activated.connect(lambda: self.tabs.setCurrentIndex(idx))
-
-    def enter_room(self):
-        text = self.room_input.text()
-        room_id = parse_room_id(text)
+    def enter_room(self, raw_room: str):
+        room_id = parse_room_id(raw_room)
         if not room_id:
-            self.append_chat("error",
-                             "Не удалось распознать ID. Введите ID (111-111) "
-                             "или ссылку вида …/room-111-111/.")
+            self.state.add_chat("error", "Неверный ID комнаты (пример: 211802880-163).")
             return
-        self.settings.setValue("last_room", self.room_input.text().strip())
-        self.controller.enter_room(room_id)
+        if self.is_running:
+            self.leave_room()
+        self.config = load_config()
+        if not self.config:
+            self.state.add_chat("error", "Сначала авторизуйтесь в меню ☰ → ⚙ Вход.")
+            return
+        self.is_running = True
+        self.state.add_chat("system", f"Вхожу в комнату {room_id}…")
+        self._run_task = self._schedule(self._run_room(room_id))
 
-    def send_chat(self):
-        text = self.chat_input.text().strip()
+    def leave_room(self):
+        if not self.is_running:
+            return
+        self.is_running = False
+        try:
+            self._schedule(self._leave_async()).result(timeout=3)
+        except Exception:
+            pass
+        self.is_connected = False
+        self.target_chat_id = None
+        self.target_imq_queue = None
+        self.state.part_clear()
+        self.state.set_state(False, "")
+        self.state.add_chat("system", "Вы вышли из комнаты.")
+
+    def send_chat(self, text: str):
+        text = (text or "").strip()
         if not text:
             return
-        low = text.lower()
-        if low.startswith(("test_api ", "subscribe ", "unsubscribe ",
-                           "spy_room ")):
-            self.append_chat("system", f"[Команда] {text}")
-            if low.startswith("test_api "):
-                self.controller.test_api(text[len("test_api "):].strip())
-            elif low.startswith("subscribe "):
-                self.controller.subscribe(text[len("subscribe "):].strip())
-            elif low.startswith("unsubscribe "):
-                self.controller.unsubscribe(
-                    text[len("unsubscribe "):].strip())
-            elif low.startswith("spy_room "):
-                rid = text[len("spy_room "):].strip()
-                self.controller.spy_room(rid)
-        else:
-            self.controller.send_message(text)
-        self.chat_input.clear()
-
-    def auth_clicked(self):
-        user = self.login_input.text().strip()
-        pwd = self.password_input.text().strip()
-        twofa = self.twofa_input.text().strip()
-        if not user or not pwd:
-            self.auth_status.setText("Заполните логин и пароль")
+        if not self.is_connected or not self.target_imq_queue:
+            self.state.add_chat("error", "Вы не в комнате.")
             return
-        if requests is None:
-            self.auth_status.setText("Библиотека requests не установлена.")
+        self._schedule(self._send_chat_async(text))
+
+    def change_seat_async(self, seat_furni_id: str, seat_number: int):
+        threading.Thread(
+            target=self._change_seat_sync,
+            args=(seat_furni_id, seat_number),
+            daemon=True,
+        ).start()
+
+    def _change_seat_sync(self, seat_furni_id: str, seat_number: int):
+        if not self.config or not self.target_chat_id:
             return
-        self.auth_status.setText(
-            "Отправляю 2FA код…" if twofa else "Отправляю запрос…")
-        self.controller.login(user, pwd, twofa)
+        hdrs = self.headers({
+            "Content-Type": "application/json; charset=UTF-8",
+            "Accept": "application/json; charset=utf-8",
+            "Origin": "https://www.imvu.com",
+            "Referer": f"https://www.imvu.com/next/chat/room-{self.target_chat_id}/",
+        })
+        url = (
+            f"https://api.imvu.com/chat/chat-{self.target_chat_id}"
+            f"/participants/user-{self.config['user_id']}"
+        )
+        fid_val: int | str = int(seat_furni_id) if str(seat_furni_id).isdigit() else str(seat_furni_id)
+        try:
+            res = requests.post(
+                url, headers=hdrs,
+                json={"seat_furni_id": fid_val, "seat_number": int(seat_number)},
+                timeout=10,
+            )
+            if res.status_code in (200, 201):
+                uid = str(self.config["user_id"])
+                if uid in self.user_cache:
+                    self.user_cache[uid]["seat_furni_id"] = str(seat_furni_id)
+                    self.user_cache[uid]["seat_number"] = int(seat_number)
+                self.state.part_seat(uid, str(seat_furni_id), int(seat_number))
+        except Exception as e:
+            self.state.add_chat("error", f"Ошибка смены места: {e}")
 
-    def subscribe_clicked(self):
-        q = self.sub_input.text().strip()
-        if q:
-            self.controller.subscribe(q)
+    def _fetch_user_sync(self, uid: str) -> dict:
+        base = {
+            "uid": uid, "uname": f"ID:{uid}", "dname": "",
+            "img_url": "", "asset_url": "", "seat_furni_id": "0", "seat_number": 1,
+        }
+        if not self.config:
+            return base
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8"})
+        if self.target_chat_id:
+            p_url = f"https://api.imvu.com/chat/chat-{self.target_chat_id}/participants/user-{uid}"
+            try:
+                r = requests.get(p_url, headers=hdrs, timeout=8)
+                if r.status_code == 200:
+                    denorm = r.json().get("denormalized", {})
+                    if p_url in denorm:
+                        pd = denorm[p_url].get("data", {})
+                        u_url = denorm[p_url].get("relations", {}).get("ref", "")
+                        ud = denorm.get(u_url, {}).get("data", {})
+                        base["uname"] = ud.get("username", base["uname"])
+                        base["dname"] = ud.get("display_name", "") or ""
+                        base["img_url"] = pd.get("look_image") or ud.get("avatar_image") or ""
+                        base["asset_url"] = pd.get("asset_url", "") or ""
+                        base["seat_furni_id"] = str(pd.get("seat_furni_id", 0))
+                        base["seat_number"] = _safe_int(pd.get("seat_number", 1), 1)
+                        return base
+            except Exception:
+                pass
+        return base
 
-    def unsubscribe_clicked(self):
-        q = self.sub_input.text().strip()
-        if q:
-            self.controller.unsubscribe(q)
+    def _fetch_participants_sync(self) -> list[dict]:
+        if not self.config or not self.target_chat_id:
+            return []
+        url = f"https://api.imvu.com/chat/chat-{self.target_chat_id}/participants"
+        try:
+            r = requests.get(url, headers=self.headers({"Accept": "application/json; charset=utf-8"}), timeout=10)
+            if r.status_code != 200:
+                return []
+            denorm = r.json().get("denormalized", {})
+            items = denorm.get(url, {}).get("data", {}).get("items", [])
+            out = []
+            for p_url in items:
+                p_node = denorm.get(p_url, {})
+                pd = p_node.get("data", {})
+                u_url = p_node.get("relations", {}).get("ref", "")
+                ud = denorm.get(u_url, {}).get("data", {})
+                m = re.search(r"user-(\d+)", u_url)
+                if not m:
+                    continue
+                uid = m.group(1)
+                rec = {
+                    "uid": uid,
+                    "uname": ud.get("username", f"ID:{uid}"),
+                    "dname": ud.get("display_name", "") or "",
+                    "img_url": pd.get("look_image") or ud.get("avatar_image") or "",
+                    "asset_url": pd.get("asset_url", "") or "",
+                    "seat_furni_id": str(pd.get("seat_furni_id", 0)),
+                    "seat_number": _safe_int(pd.get("seat_number", 1), 1),
+                }
+                self.user_cache[uid] = rec
+                out.append(rec)
+            return out
+        except Exception:
+            return []
 
-    def spy_clicked(self):
-        q = self.sub_input.text().strip()
-        rid = parse_room_id(q)
-        if rid:
-            self.controller.spy_room(rid)
-        elif q:
-            self.controller.spy_room(q)
+    def fetch_scene3d_sync(self) -> dict:
+        if not self.config or not self.target_chat_id:
+            return {"ok": False, "error": "Сначала войдите в комнату."}
+        room_id = str(self.target_chat_id)
+        hdrs = self.headers({
+            "Accept": "application/json; charset=utf-8",
+            "Origin": "https://www.imvu.com",
+            "Referer": f"https://www.imvu.com/next/chat/room-{room_id}/",
+        })
+        room_name = f"Комната {room_id}"
+        avatar_lights = True
+        scene_url = f"https://api.imvu.com/scene/scene-{room_id}"
+        try:
+            r_url = f"https://api.imvu.com/room/room-{room_id}"
+            rr = requests.get(r_url, headers=hdrs, timeout=10)
+            if rr.status_code == 200:
+                rn = rr.json().get("denormalized", {}).get(r_url, {})
+                rd = rn.get("data", {})
+                room_name = rd.get("name") or room_name
+                if isinstance(rd.get("avatar_lights"), bool):
+                    avatar_lights = rd["avatar_lights"]
+                scene_url = rn.get("relations", {}).get("scene") or scene_url
+        except Exception:
+            pass
 
-    def on_chat(self, kind: str, text: str):
-        if kind == "chat" and "|" in text:
-            who, msg = text.split("|", 1)
-            stamp = datetime.now().strftime("%H:%M")
-            self.chat_view.append(
-                f"<span style='color:#7d8296;font-size:11px'>{stamp}</span> "
-                f"<span style='color:#c93cd0;font-weight:700'>{who}:</span> "
-                f"<span style='color:#e6e8f0'>{msg}</span>")
+        try:
+            rs = requests.get(scene_url, headers=hdrs, timeout=10)
+            if rs.status_code != 200:
+                return {"ok": False, "error": f"Сцена: HTTP {rs.status_code}"}
+            sn = rs.json().get("denormalized", {}).get(scene_url, {})
+            room_asset_url = sn.get("data", {}).get("room_asset_url", "")
+            if not room_asset_url:
+                return {"ok": False, "error": "Нет room_asset_url."}
+            furni_url = sn.get("relations", {}).get("furniture") or f"{scene_url}/furniture"
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+        furniture_specs = []
+        seen: set[str] = set()
+        next_url = furni_url
+        pages = 0
+        while next_url and pages < 20:
+            pages += 1
+            try:
+                rf = requests.get(next_url, headers=hdrs, timeout=12)
+                if rf.status_code != 200:
+                    break
+                fj = rf.json()
+                denorm = fj.get("denormalized", {})
+                col = denorm.get(fj.get("id") or next_url)
+                if not col:
+                    col = next((v for v in denorm.values() if isinstance(v, dict) and "items" in v.get("data", {})), None)
+                if not col:
+                    break
+                for edge_url in col.get("data", {}).get("items", []):
+                    ref = denorm.get(edge_url, {}).get("relations", {}).get("ref", "")
+                    fd = denorm.get(ref, {}).get("data", {})
+                    if not fd.get("asset_url") or fd.get("instance_id") is None:
+                        continue
+                    fid = str(fd["instance_id"])
+                    if fid in seen:
+                        continue
+                    seen.add(fid)
+                    furniture_specs.append({
+                        "instanceId": fid,
+                        "assetUrl": str(fd["asset_url"]),
+                        "attachmentNodeName": str(fd.get("node", "")),
+                        "x": _safe_float(fd.get("x", 0.0)),
+                        "y": _safe_float(fd.get("y", 0.0)),
+                        "z": _safe_float(fd.get("z", 0.0)),
+                        "yaw": _safe_float(fd.get("yaw", 0.0)),
+                        "pitch": _safe_float(fd.get("pitch", 0.0)),
+                        "roll": _safe_float(fd.get("roll", 0.0)),
+                        "scale": _safe_float(fd.get("scale", 1.0), 1.0),
+                        "lock": bool(fd.get("lock", False)),
+                        "syncPropActions": bool(fd.get("sync_prop_actions", False)),
+                        "syncSeatStances": bool(fd.get("sync_seat_stances", False)),
+                        "isPoseProduct": bool(fd.get("is_pose_product", False)),
+                    })
+                rels = col.get("relations")
+                next_url = rels.get("next") if isinstance(rels, dict) else None
+            except Exception:
+                break
+
+        parts = self._fetch_participants_sync()
+        return {
+            "ok": True,
+            "room_id": room_id,
+            "room_name": room_name,
+            "my_uid": str(self.config.get("user_id", "")),
+            "avatar_lights": avatar_lights,
+            "polaris_url": POLARIS_URL,
+            "scene_spec": {
+                "roomAssetUrl": room_asset_url,
+                "furnitureSpecs": furniture_specs,
+                "participantSpecs": [],
+                "sceneCameraSpec": {
+                    "cameraSpecEnabled": False,
+                    "povX": 0.0, "povY": 0.0, "povZ": 0.0,
+                    "targetX": 0.0, "targetY": 0.0, "targetZ": 0.0,
+                },
+            },
+            "participants": parts,
+        }
+
+    def fetch_imvu_outfits_sync(self) -> dict:
+        self.config = self.config or load_config()
+        if not self.config:
+            return {"ok": False, "error": "Нет авторизации."}
+        uid = str(self.config.get("user_id", ""))
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        next_url = f"https://api.imvu.com/user/user-{uid}/outfits?limit=50"
+        outfits = []
+        pages = 0
+        while next_url and pages < 4:
+            pages += 1
+            try:
+                r = requests.get(next_url, headers=hdrs, timeout=12)
+                if r.status_code != 200:
+                    return {"ok": False, "error": f"HTTP {r.status_code}"}
+                j = r.json()
+                denorm = j.get("denormalized", {})
+                col = denorm.get(j.get("id") or next_url)
+                if not col:
+                    col = next((v for v in denorm.values() if isinstance(v, dict) and "items" in v.get("data", {})), None)
+                if not col:
+                    break
+                for item_url in col.get("data", {}).get("items", []):
+                    node = denorm.get(item_url, {})
+                    ref = node.get("relations", {}).get("ref")
+                    if ref and ref in denorm:
+                        node = denorm[ref]
+                    d = node.get("data", {})
+                    if not d:
+                        continue
+                    look_url = d.get("look_url") or ""
+                    pids = []
+                    if look_url and "/look/" in look_url:
+                        raw_part = unquote(look_url.split("/look/", 1)[1].split("?")[0])
+                        pids = parse_product_ids(raw_part)
+                    outfits.append({
+                        "id": item_url,
+                        "name": d.get("outfit_name") or "Без названия",
+                        "image": d.get("outfit_image") or "",
+                        "asset_url": d.get("asset_url") or "",
+                        "look_url": look_url,
+                        "pids": pids,
+                    })
+                rels = col.get("relations")
+                next_url = rels.get("next") if isinstance(rels, dict) else None
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        return {"ok": True, "outfits": outfits}
+
+    def try_on_sync(self, add_pids: list[str], gender: str = "auto",
+                    target_uid: str = "", replace: bool = False) -> dict:
+        self.config = self.config or load_config()
+        if not self.config:
+            return {"ok": False, "error": "Нет авторизации."}
+        uid = str(target_uid or self.config.get("user_id", "")).strip()
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+
+        # Если нужно надеть полный набор PID (например, сохранённый IMVU-наряд)
+        if replace and add_pids:
+            look_url = f"https://api.imvu.com/look_model/look_model-look-{','.join(add_pids)}"
+            try:
+                r = requests.get(look_url, headers=hdrs, timeout=12)
+                if r.status_code == 200:
+                    denorm = r.json().get("denormalized", {})
+                    for v in denorm.values():
+                        if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                            return {"ok": True, "asset_url": v["data"]["asset_url"]}
+            except Exception:
+                pass
+
+        params = {"add": ",".join(add_pids)} if add_pids else {}
+        g = (gender or "auto").lower()
+        urls = []
+        if g == "female":
+            urls.append("https://api.imvu.com/look_model/look_model-avatar-ftux_female")
+        elif g == "male":
+            urls.append("https://api.imvu.com/look_model/look_model-avatar-ftux_male")
         else:
-            self.append_chat(kind, text)
+            if self.target_chat_id and uid.isdigit():
+                urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
+            if uid.isdigit():
+                urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
+            urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{self.config['user_id']}")
 
-    def append_chat(self, kind: str, text: str):
-        color = CHAT_COLORS.get(kind, "#e6e8f0")
-        stamp = datetime.now().strftime("%H:%M")
-        self.chat_view.append(
-            f"<span style='color:#7d8296;font-size:11px'>{stamp}</span> "
-            f"<span style='color:{color}'>{text}</span>")
+        last_err = "Не удалось собрать образ."
+        for base_url in urls:
+            try:
+                r = requests.get(base_url, params=params, headers=hdrs, timeout=12)
+                if r.status_code != 200:
+                    last_err = f"HTTP {r.status_code}"
+                    continue
+                denorm = r.json().get("denormalized", {})
+                for v in denorm.values():
+                    if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                        return {"ok": True, "asset_url": v["data"]["asset_url"]}
+            except Exception as e:
+                last_err = str(e)
+        return {"ok": False, "error": last_err}
 
-    def on_auth(self, kind: str, message: str):
-        if kind == "need2fa":
-            self.auth_status.setText(message)
-            self.tabs.setCurrentWidget(self.tabs.widget(3))
-        elif kind == "ok":
-            self.auth_status.setText(message)
+    def fetch_product_3d_sync(self, pid: str) -> dict:
+        self.config = self.config or load_config()
+        if not self.config:
+            return {"ok": False, "error": "Нет авторизации."}
+        pids = parse_product_ids(pid)
+        if not pids:
+            return {"ok": False, "error": "Некорректный ID."}
+        pid = pids[0]
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        p_url = f"https://api.imvu.com/product/product-{pid}"
+        try:
+            r = requests.get(p_url, headers=hdrs, timeout=12)
+            if r.status_code != 200:
+                return {"ok": False, "error": f"Товар #{pid}: HTTP {r.status_code}"}
+            j = r.json()
+            denorm = j.get("denormalized", {})
+            pd = (denorm.get(p_url) or denorm.get(j.get("id")) or {}).get("data", {})
+            asset_url = pd.get("asset_url") or ""
+            scene_url = pd.get("scene_url") or ""
+            is_tags = pd.get("is") or []
+            if isinstance(is_tags, str):
+                is_tags = [is_tags]
+            cat_path = pd.get("category_path") or []
+            cat_id = _safe_int(cat_path[-1].get("id", 0), 0) if (isinstance(cat_path, list) and cat_path and isinstance(cat_path[-1], dict)) else 0
+
+            kind = "avatar"
+            if any(t in ("furniture_room", "locked_room", "room") for t in is_tags) or "/asset/room/" in asset_url:
+                kind = "room"
+            elif any("furniture" in str(t) for t in is_tags) or "/asset/furniture/" in asset_url:
+                kind = "furniture"
+
+            if kind == "room" and not asset_url and scene_url:
+                rs = requests.get(scene_url, headers=hdrs, timeout=10)
+                if rs.status_code == 200:
+                    asset_url = rs.json().get("denormalized", {}).get(scene_url, {}).get("data", {}).get("room_asset_url", "") or asset_url
+
+            return {
+                "ok": True,
+                "pid": pid,
+                "name": pd.get("product_name") or f"#{pid}",
+                "kind": kind,
+                "gender": (pd.get("gender") or "").lower(),
+                "asset_url": asset_url,
+                "category_id": cat_id,
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # --- Async IMQ ---
+
+    async def _send_json(self, data: dict):
+        if self.ws:
+            try:
+                await self.ws.send(json.dumps(data))
+            except Exception:
+                pass
+
+    async def _send_system_msg(self, text: str):
+        chat_id = self.target_imq_queue.split("/")[-1]
+        payload = {"chatId": chat_id, "message": text, "to": 0, "userId": self.config["user_id"]}
+        b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("utf-8")
+        await self._send_json({
+            "record": "msg_c2g_send_message",
+            "queue": self.target_imq_queue,
+            "mount": "messages",
+            "message": b64,
+            "op_id": self._next_op(),
+        })
+
+    async def _send_chat_async(self, text: str):
+        await self._send_system_msg(text)
+        self.state.add_chat("self", text)
+
+    async def _leave_async(self):
+        if self.target_imq_queue:
+            await self._send_json({
+                "record": "msg_c2g_unsubscribe",
+                "queues": [self.target_imq_queue, f"inv:/chat/chat-{self.target_chat_id}"],
+            })
+            try:
+                del_url = f"https://api.imvu.com/chat/chat-{self.target_chat_id}/participants/user-{self.config['user_id']}"
+                await asyncio.to_thread(requests.delete, del_url, headers=self.headers(), timeout=5)
+            except Exception:
+                pass
+        if self.ws:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+
+    def _join_room_rest(self, room_id: str) -> str | None:
+        hdrs = self.headers({
+            "Content-Type": "application/json; charset=UTF-8",
+            "Accept": "application/json; charset=utf-8",
+            "Origin": "https://www.imvu.com",
+            "Referer": f"https://www.imvu.com/next/chat/room-{room_id}/",
+        })
+        try:
+            r = requests.post(f"https://api.imvu.com/chat/chat-{room_id}/participants", headers=hdrs, json={}, timeout=10)
+            if r.status_code not in (200, 201):
+                self.state.add_chat("error", f"Ошибка входа: HTTP {r.status_code}")
+                return None
+            g_url = f"https://api.imvu.com/chat/chat-{room_id}"
+            gr = requests.get(g_url, headers=hdrs, timeout=10)
+            if gr.status_code == 200:
+                return gr.json().get("denormalized", {}).get(g_url, {}).get("data", {}).get("imq_queue")
+        except Exception as e:
+            self.state.add_chat("error", f"REST ошибка: {e}")
+        return None
+
+    async def _run_room(self, room_id: str):
+        self.target_chat_id = room_id
+        self.target_imq_queue = await asyncio.to_thread(self._join_room_rest, room_id)
+        if not self.target_imq_queue:
+            self.is_running = False
+            self.state.set_state(False, "")
+            return
+
+        hdrs = {"Origin": "https://www.imvu.com", "User-Agent": self.config.get("user_agent", DEFAULT_UA)}
+        while self.is_running:
+            try:
+                try:
+                    self.ws = await websockets.connect(self.config["imq_endpoint"], additional_headers=hdrs, ping_interval=None)
+                except TypeError:
+                    self.ws = await websockets.connect(self.config["imq_endpoint"], extra_headers=hdrs, ping_interval=None)
+                encoded = base64.b64encode(self.config["osCsid"].encode("utf-8")).decode("utf-8")
+                await self._send_json({
+                    "record": "msg_c2g_connect",
+                    "user_id": str(self.config["user_id"]),
+                    "cookie": encoded,
+                    "metadata": [
+                        {"record": "metadata", "key": "app", "value": "aW12dV9uZXh0"},
+                        {"record": "metadata", "key": "platform_type", "value": "Ymln"},
+                    ],
+                    "op_id": 0,
+                })
+                t_listen = asyncio.create_task(self._listen())
+                t_ping = asyncio.create_task(self._ping_loop())
+                t_keep = asyncio.create_task(self._keepalive_loop())
+                _, pending = await asyncio.wait({t_listen, t_ping, t_keep}, return_when=asyncio.FIRST_COMPLETED)
+                for t in pending:
+                    t.cancel()
+                if not self.is_running:
+                    break
+                self.is_connected = False
+                self.state.set_state(False, room_id)
+                self.state.add_chat("system", "Переподключение через 5 сек…")
+                await asyncio.sleep(5)
+            except Exception as e:
+                self.state.add_chat("error", f"WS ошибка: {e}")
+                await asyncio.sleep(5)
+
+    async def _ping_loop(self):
+        while self.is_running:
+            await asyncio.sleep(10)
+            if self.is_connected:
+                await self._send_json({"record": "msg_c2g_ping"})
+
+    async def _keepalive_loop(self):
+        hdrs = self.headers({
+            "Content-Type": "application/json; charset=UTF-8",
+            "Accept": "application/json; charset=utf-8",
+            "Origin": "https://www.imvu.com",
+        })
+        url = f"https://api.imvu.com/chat/chat-{self.target_chat_id}/participants/user-{self.config['user_id']}"
+        while self.is_running:
+            await asyncio.sleep(10)
+            if self.is_connected:
+                try:
+                    await asyncio.to_thread(requests.post, url, headers=hdrs, json={}, timeout=10)
+                except Exception:
+                    pass
+
+    async def _listen(self):
+        try:
+            async for raw in self.ws:
+                if not self.is_running:
+                    break
+                await self._handle_imq(raw)
+        except Exception:
+            pass
+
+    async def _handle_imq(self, raw: str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return
+        rec = data.get("record")
+        if rec == "msg_g2c_result" and data.get("op_id") == 0 and data.get("status") == 0:
+            self.is_connected = True
+            self.state.set_state(True, str(self.target_chat_id))
+            await self._send_json({"record": "msg_c2g_open_floodgates"})
+            for qname in (self.target_imq_queue, f"inv:/chat/chat-{self.target_chat_id}"):
+                await self._send_json({
+                    "record": "msg_c2g_subscribe",
+                    "queues_with_results": [{"record": "subscription", "name": qname, "op_id": self._next_op()}],
+                })
+            await self._send_system_msg("*imvu:isPureUser")
+            await asyncio.sleep(0.2)
+            await self._send_system_msg(f"*msg SeatAssignment 0 {self.config['user_id']} 0 0")
+            self.state.part_clear()
+            for p in await asyncio.to_thread(self._fetch_participants_sync):
+                self.state.part_upsert(p)
+            self.state.add_chat("system", f"Вы вошли в комнату {self.target_chat_id}.")
+
+        elif rec == "msg_g2c_send_message":
+            mount = data.get("mount")
+            enc = data.get("message", "")
+            if not enc:
+                return
+            try:
+                decoded = base64.b64decode(enc).decode("utf-8")
+            except Exception:
+                decoded = enc if isinstance(enc, str) else ""
+
+            if mount == "messages":
+                try:
+                    p = json.loads(decoded)
+                    sid = str(p.get("userId", ""))
+                    txt = p.get("message", "")
+                    if txt.startswith("*msg SeatAssignment "):
+                        parts = txt.split()
+                        if len(parts) >= 6:
+                            uid, snum, fid = parts[3], _safe_int(parts[4], 1), parts[5]
+                            if uid in self.user_cache:
+                                self.user_cache[uid]["seat_number"] = snum
+                                self.user_cache[uid]["seat_furni_id"] = fid
+                            self.state.part_seat(uid, fid, snum)
+                    elif txt.startswith("*imvu:trigger "):
+                        trig = txt[len("*imvu:trigger "):].strip()
+                        if trig:
+                            self.state.part_trigger(sid, trig)
+                    elif not txt.startswith("*") and sid != str(self.config.get("user_id")):
+                        info = self.user_cache.get(sid) or await asyncio.to_thread(self._fetch_user_sync, sid)
+                        self.user_cache[sid] = info
+                        who = info.get("dname") or info.get("uname") or sid
+                        self.state.add_chat("chat", f"{who}|{txt}")
+                except Exception:
+                    pass
+
+            elif mount == "edge:participants":
+                try:
+                    p = json.loads(decoded)
+                    act = p.get("action")
+                    objs = p.get("objects", [])
+                    if not objs:
+                        return
+                    m = re.search(r"user-(\d+)", objs[0])
+                    if not m:
+                        return
+                    uid = m.group(1)
+                    if act in ("created", "updated"):
+                        info = await asyncio.to_thread(self._fetch_user_sync, uid)
+                        self.user_cache[uid] = info
+                        self.state.part_upsert(info)
+                        who = info.get("dname") or info.get("uname") or uid
+                        self.state.add_chat("enter" if act == "created" else "update",
+                                            f"{'➡ Вошёл' if act == 'created' else '🔄 Обновил образ'}: {who}")
+                    elif act == "deleted":
+                        old = self.user_cache.pop(uid, {})
+                        self.state.part_remove(uid)
+                        who = old.get("dname") or old.get("uname") or uid
+                        self.state.add_chat("leave", f"⬅ Вышел: {who}")
+                except Exception:
+                    pass
+
+
+class AssetProxyCache:
+    CACHEABLE_HOSTS = {"asset-server-akm.imvu.com", "webasset-akm.imvu.com", "static-akm.imvu.com"}
+
+    def __init__(self):
+        self._locks = {k: threading.Lock() for k in NORTHSTAR_FILES}
+        self._session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
+
+    def get_engine_file(self, filename: str) -> tuple[int, str, bytes]:
+        spec = NORTHSTAR_FILES.get(filename)
+        if not spec:
+            return 404, "text/plain; charset=utf-8", b"Not found"
+        for cand in [filename] + spec["aliases"]:
+            lp = APP_DIR / cand
+            if lp.is_file() and lp.stat().st_size > 100:
+                return 200, spec["mime"], lp.read_bytes()
+        ENGINE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cp = ENGINE_CACHE_DIR / filename
+        with self._locks[filename]:
+            if cp.is_file() and cp.stat().st_size > 100:
+                return 200, spec["mime"], cp.read_bytes()
+            try:
+                r = self._session.get(
+                    spec["url"],
+                    headers={"User-Agent": DEFAULT_UA, "Origin": "https://www.imvu.com", "Referer": "https://www.imvu.com/"},
+                    timeout=60,
+                )
+                if r.status_code != 200:
+                    return r.status_code, "text/plain", b"CDN error"
+                tmp = cp.with_suffix(cp.suffix + ".tmp")
+                tmp.write_bytes(r.content)
+                tmp.replace(cp)
+                return 200, spec["mime"], r.content
+            except Exception as e:
+                return 502, "text/plain", str(e).encode("utf-8")
+
+    def proxy_get(self, target_url: str, accept_hdr: str, extra: dict) -> tuple[int, dict, bytes]:
+        parsed = urlparse(target_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or not (host == "imvu.com" or host.endswith(".imvu.com")):
+            return 403, {"Content-Type": "text/plain"}, b"Forbidden"
+
+        cacheable = host in self.CACHEABLE_HOSTS
+        c_bin = c_meta = None
+        if cacheable:
+            key = hashlib.sha256(f"{target_url}|{accept_hdr}".encode("utf-8")).hexdigest()
+            sub = ASSET_CACHE_DIR / key[:2]
+            c_bin, c_meta = sub / f"{key}.bin", sub / f"{key}.json"
+            if c_bin.is_file() and c_meta.is_file():
+                try:
+                    meta = json.loads(c_meta.read_text(encoding="utf-8"))
+                    return 200, meta.get("headers", {}), c_bin.read_bytes()
+                except Exception:
+                    pass
+
+        hdrs = {"User-Agent": DEFAULT_UA, "Origin": "https://www.imvu.com", "Referer": "https://www.imvu.com/"}
+        if accept_hdr:
+            hdrs["Accept"] = accept_hdr
+        hdrs.update(extra)
+        if host in ("api.imvu.com", "www.imvu.com", "secure.imvu.com"):
             cfg = load_config()
             if cfg:
-                self.user_label.setText(f"ID: {cfg.get('user_id')}")
-            self.tabs.setCurrentIndex(0)
-            self.append_chat("system",
-                             "Авторизация успешна. Вставьте ссылку и нажмите «Войти».")
-        else:
-            self.auth_status.setText(message)
+                hdrs = build_api_headers(cfg, hdrs)
 
-    def on_packet(self, direction: str, json_str: str):
-        filt = self.debug_filter.text().strip().lower()
-        if filt and filt not in json_str.lower():
-            return
-        ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        short = json_str[:100] + ("…" if len(json_str) > 100 else "")
-        item = QListWidgetItem(f"[{ts}] [{direction}] {short}")
-        item.setData(Qt.UserRole, json_str)
-        item.setData(Qt.UserRole + 1, f"[{ts}] [{direction}] {short}")
-        item.setForeground(QColor("#3ddc84" if direction == "IN" else "#f0a45c"))
-        self.packet_list.addItem(item)
-        while self.packet_list.count() > MAX_PACKETS:
-            self.packet_list.takeItem(0)
-        self.packet_list.scrollToBottom()
-
-    def on_part_clear(self):
-        self.part_list.clear()
-        self.participants.clear()
-        self._update_part_count()
-
-    def on_part_add(self, uid: str, uname: str, dname: str, img_b64: str):
-        if uid in self.participants:
-            return
-        label = f"{uname} ({dname})" if dname else uname
-        item = QListWidgetItem(label)
-        item.setData(Qt.UserRole, uid)
-        item.setTextAlignment(Qt.AlignHCenter)
-        item.setToolTip(f"{uname}\nID: {uid}")
-        if img_b64:
-            pm = self._pixmap_from_b64(img_b64)
-            if pm:
-                item.setIcon(QIcon(pm))
-        self.part_list.addItem(item)
-        self.participants[uid] = item
-        self._update_part_count()
-
-    def on_part_remove(self, uid: str):
-        item = self.participants.pop(uid, None)
-        if item:
-            row = self.part_list.row(item)
-            self.part_list.takeItem(row)
-            self._update_part_count()
-
-    def on_part_update(self, uid: str, uname: str, dname: str, img_b64: str):
-        item = self.participants.get(uid)
-        if not item:
-            self.on_part_add(uid, uname, dname, img_b64)
-            return
-        item.setText(f"{uname} ({dname})" if dname else uname)
-        if img_b64:
-            pm = self._pixmap_from_b64(img_b64)
-            if pm:
-                item.setIcon(QIcon(pm))
-
-    def on_state(self, connected: bool, room_id: str):
-        self.leave_btn.setEnabled(connected)
-        self.enter_btn.setEnabled(not connected)
-        if connected:
-            self.lbl_state.setText(f"🟢  В комнате {room_id}")
-        else:
-            self.lbl_state.setText("⚪  Не в комнате")
-
-    @staticmethod
-    def _pixmap_from_b64(img_b64: str) -> QPixmap | None:
         try:
-            data = base64.b64decode(img_b64)
-            img = QImage.fromData(data)
-            if img.isNull():
-                return None
-            pm = QPixmap.fromImage(img)
-            return pm.scaled(AVATAR_SIZE, AVATAR_SIZE,
-                             Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        except Exception:
-            return None
-
-    def _update_part_count(self):
-        self.part_hint.setText(f"Участников: {self.part_list.count()}")
-
-    def _packet_clicked(self, item: QListWidgetItem):
-        raw = item.data(Qt.UserRole)
-        try:
-            pretty = json.dumps(json.loads(raw), indent=2, ensure_ascii=False)
-        except Exception:
-            pretty = raw
-        self.packet_details.setPlainText(pretty)
-
-    def _clear_debug(self):
-        self.packet_list.clear()
-        self.packet_details.clear()
-
-    def _apply_debug_filter(self):
-        filt = self.debug_filter.text().strip().lower()
-        keep = []
-        for i in range(self.packet_list.count()):
-            it = self.packet_list.item(i)
-            raw = it.data(Qt.UserRole)
-            display = it.data(Qt.UserRole + 1) or raw[:100]
-            if not filt or filt in raw.lower():
-                keep.append((raw, display, it.foreground()))
-        self.packet_list.blockSignals(True)
-        self.packet_list.clear()
-        for raw, display, color in keep:
-            item = QListWidgetItem(display)
-            item.setData(Qt.UserRole, raw)
-            item.setData(Qt.UserRole + 1, display)
-            item.setForeground(color)
-            self.packet_list.addItem(item)
-        self.packet_list.blockSignals(False)
-
-    def _show_config(self):
-        cfg = load_config()
-        if not cfg:
-            QMessageBox.information(self, "config.json", "Файл не найден.")
-            return
-        QMessageBox.information(
-            self, "config.json",
-            json.dumps(cfg, indent=2, ensure_ascii=False))
-
-    def closeEvent(self, ev):
-        self.settings.setValue("geometry", self.saveGeometry())
-        self.controller.shutdown()
-        super().closeEvent(ev)
+            r = self._session.get(target_url, headers=hdrs, timeout=30)
+            out_h = {"Content-Type": r.headers.get("Content-Type", "application/octet-stream")}
+            if "X-Mesh-Quality-Hint" in r.headers:
+                out_h["X-Mesh-Quality-Hint"] = r.headers["X-Mesh-Quality-Hint"]
+            if cacheable and r.status_code == 200 and c_bin and c_meta:
+                try:
+                    c_bin.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = c_bin.with_suffix(".tmp")
+                    tmp.write_bytes(r.content)
+                    tmp.replace(c_bin)
+                    c_meta.write_text(json.dumps({"url": target_url, "headers": out_h}), encoding="utf-8")
+                except Exception:
+                    pass
+            return r.status_code, out_h, r.content
+        except Exception as e:
+            return 502, {"Content-Type": "text/plain"}, str(e).encode("utf-8")
 
 
+WEB_HTML = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>IMVU 3D</title>
+<style>
+  :root {
+    --bg: #0f1118;
+    --panel: rgba(24, 27, 38, 0.94);
+    --panel-solid: #181b26;
+    --panel2: #232838;
+    --border: rgba(255,255,255,0.11);
+    --text: #eef0f6;
+    --muted: #9aa0b5;
+    --accent: #c93cd0;
+    --accent-h: #a92bb1;
+    --danger: #f4547c;
+    --ok: #3ddc84;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; height: 100dvh;
+    background: var(--bg); color: var(--text); overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+  }
 
-def main() -> int:
-    app = QApplication(sys.argv)
-    app.setStyle("Fusion")
-    app.setApplicationName("IMVU Chat Bot")
-    app.setOrganizationName("SingleFileApps")
-    app.setStyleSheet(make_qss())
+  /* 3D сцена на весь экран */
+  #stage {
+    position: fixed; inset: 0; background: #0c0e15; overflow: hidden;
+  }
+  #canvas-host { position: absolute; inset: 0; }
+  #canvas-host canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; }
+  #labels { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+  .v-label {
+    position: absolute; transform: translate(-50%, -100%);
+    background: rgba(15,17,24,0.78); color: #fff;
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 7px;
+    padding: 2px 7px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .v-label.active { border-color: var(--accent); color: #f8c8fa; }
 
-    missing = []
-    if requests is None:
-        missing.append(f"requests ({_REQ_ERR})")
-    if websockets is None:
-        missing.append(f"websockets ({_WS_ERR})")
-    if missing:
-        QMessageBox.critical(
-            None, "Нет зависимостей",
-            "Установите недостающие библиотеки:\n\n"
-            "pip install PySide6 requests websockets\n\n"
-            + "\n".join(missing))
-        return 1
+  /* Верхняя панель поверх 3D */
+  .topbar {
+    position: fixed; top: max(10px, env(safe-area-inset-top)); left: 10px; right: 10px;
+    display: flex; align-items: center; gap: 8px; z-index: 20; pointer-events: none;
+  }
+  .topbar > * { pointer-events: auto; }
+  .icon-btn {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 10px; height: 38px; padding: 0 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
+    backdrop-filter: blur(10px);
+  }
+  .icon-btn:hover { background: var(--panel2); }
+  .icon-btn.burger { width: 40px; padding: 0; justify-content: center; font-size: 18px; }
+  .icon-btn.danger { color: var(--danger); }
+  .icon-btn.active { border-color: var(--accent); }
+  .pill {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; height: 38px; padding: 0 12px;
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--muted); backdrop-filter: blur(10px);
+    max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .spacer { flex: 1; }
 
-    win = MainWindow()
-    win.show()
-    return app.exec()
+  /* Прогресс загрузки 3D */
+  #progress {
+    position: fixed; top: 58px; left: 50%; transform: translateX(-50%);
+    width: min(360px, calc(100% - 24px)); background: var(--panel);
+    border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
+    z-index: 18; display: none; flex-direction: column; gap: 6px;
+  }
+  #progress.open { display: flex; }
+  .bar-bg { height: 4px; background: var(--panel2); border-radius: 2px; overflow: hidden; }
+  .bar-fill { height: 100%; width: 0%; background: var(--accent); transition: width .15s; }
+
+  /* Стартовый экран 3D (выбор грузить / не грузить) */
+  #idle {
+    position: fixed; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; padding: 24px; text-align: center;
+    background: radial-gradient(circle at center, #1b1f2e 0%, #0d0f16 100%);
+  }
+  #idle.hidden { display: none; }
+  #idle h1 { margin: 0; font-size: 18px; }
+  #idle p { margin: 0; color: var(--muted); max-width: 360px; line-height: 1.45; }
+  .opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .opts label { color: var(--muted); font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+
+  /* Выдвижная левая панель */
+  #drawer-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 30;
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+  }
+  #drawer-bg.open { opacity: 1; pointer-events: auto; }
+  #drawer {
+    position: fixed; top: 0; left: 0; bottom: 0; width: min(350px, 88vw);
+    background: var(--panel-solid); border-right: 1px solid var(--border);
+    z-index: 31; transform: translateX(-102%); transition: transform .22s ease;
+    display: flex; flex-direction: column;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  #drawer.open { transform: translateX(0); }
+  .drawer-head {
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .drawer-tabs {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+    padding: 8px 10px; border-bottom: 1px solid var(--border);
+  }
+  .d-tab {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    border-radius: 8px; padding: 7px 4px; font-size: 12px; cursor: pointer;
+  }
+  .d-tab.active { background: var(--panel2); color: var(--text); border-color: var(--border); font-weight: 600; }
+  .drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; }
+  .d-pane { display: none; flex-direction: column; gap: 10px; }
+  .d-pane.active { display: flex; }
+
+  /* Формы и кнопки */
+  input[type="text"], input[type="password"], select {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 9px; padding: 8px 10px; font-size: 13px; outline: none; width: 100%;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .btn {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 9px; padding: 8px 12px; cursor: pointer; font-size: 13px;
+    white-space: nowrap;
+  }
+  .btn.sm { padding: 5px 9px; font-size: 12px; border-radius: 7px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-h); }
+  .btn.danger { color: var(--danger); }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .hint { color: var(--muted); font-size: 11px; line-height: 1.4; }
+
+  /* Карточки участников и нарядов */
+  .card-list { display: flex; flex-direction: column; gap: 8px; }
+  .item-card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px; display: flex; align-items: center; gap: 10px;
+  }
+  .item-card.controlled { border-color: var(--accent); }
+  .thumb {
+    width: 48px; height: 48px; border-radius: 8px; object-fit: cover;
+    background: var(--bg); flex-shrink: 0; display: flex; align-items: center;
+    justify-content: center; color: var(--muted); font-weight: 700;
+  }
+  .item-info { flex: 1; min-width: 0; }
+  .item-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .grid-outfits { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .outfit-tile {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px; cursor: pointer; text-align: center; display: flex; flex-direction: column; gap: 5px;
+  }
+  .outfit-tile:hover { border-color: var(--accent); }
+  .outfit-tile img { width: 100%; aspect-ratio: 1/1; object-fit: contain; border-radius: 7px; background: var(--bg); }
+  .outfit-tile span { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Нижняя всплывающая плашка мини-чата */
+  #chat-sheet {
+    position: fixed; left: 50%; bottom: 0; transform: translateX(-50%);
+    width: min(520px, 100%); z-index: 25;
+    background: var(--panel); border: 1px solid var(--border); border-bottom: none;
+    border-radius: 14px 14px 0 0; backdrop-filter: blur(12px);
+    display: flex; flex-direction: column;
+    transition: height .22s ease;
+    height: 36px;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  #chat-sheet.open { height: min(46dvh, 360px); }
+  .chat-handle {
+    height: 36px; flex-shrink: 0; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    user-select: none; touch-action: none;
+  }
+  .handle-bar { width: 42px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.28); }
+  .handle-lbl { font-size: 12px; color: var(--muted); }
+  .unread-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: none;
+  }
+  .unread-dot.show { display: inline-block; }
+  #chat-feed {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px;
+    line-height: 1.45; word-wrap: break-word;
+  }
+  .chat-line { margin-bottom: 4px; font-size: 12.5px; }
+  .chat-ts { color: #7b8196; font-size: 10.5px; margin-right: 5px; }
+  .chat-who { color: var(--accent); font-weight: 700; margin-right: 4px; }
+  .chat-form { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="canvas-host"></div>
+  <div id="labels"></div>
+</div>
+
+<!-- Верхняя панель -->
+<div class="topbar">
+  <button id="burger-btn" class="icon-btn burger" title="Меню">☰</button>
+  <div id="target-pill" class="pill">🎮 <strong id="target-name">Вы</strong></div>
+  <div class="spacer"></div>
+  <button id="focus-btn" class="icon-btn" style="display:none" title="Камера на управляемого">🎯</button>
+  <button id="seats-btn" class="icon-btn active" style="display:none" title="Показать/скрыть места">🪑</button>
+  <button id="stop3d-btn" class="icon-btn danger" style="display:none" title="Выключить 3D">⏹</button>
+</div>
+
+<div id="progress">
+  <div id="progress-text">Загрузка…</div>
+  <div class="bar-bg"><div id="progress-fill" class="bar-fill"></div></div>
+</div>
+
+<!-- Стартовый экран 3D -->
+<div id="idle">
+  <h1>IMVU 3D</h1>
+  <p id="idle-sub">Откройте меню ☰ → «⚙ Вход», чтобы войти в комнату, затем нажмите «Запустить 3D».</p>
+  <div class="opts">
+    <label>Масштаб:
+      <select id="scale-sel" style="width:auto">
+        <option value="0.75">0.75x</option>
+        <option value="1" selected>1.0x</option>
+        <option value="auto">HiDPI</option>
+      </select>
+    </label>
+    <label><input id="sound-cb" type="checkbox"> Звуки</label>
+  </div>
+  <button id="start3d-btn" class="btn primary" disabled>▶ Запустить 3D</button>
+</div>
+
+<!-- Левая выдвижная панель -->
+<div id="drawer-bg"></div>
+<aside id="drawer">
+  <div class="drawer-head">
+    <strong id="drawer-room">⚪ Не в комнате</strong>
+    <button id="drawer-close" class="btn sm">✕</button>
+  </div>
+  <div class="drawer-tabs">
+    <button class="d-tab active" data-pane="people">👥 Люди</button>
+    <button class="d-tab" data-pane="imvu">👔 IMVU</button>
+    <button class="d-tab" data-pane="mine">🎒 Мои</button>
+    <button class="d-tab" data-pane="room">⚙ Вход</button>
+  </div>
+  <div class="drawer-body">
+    <!-- ЛЮДИ + NPC -->
+    <div class="d-pane active" id="pane-people">
+      <div class="row">
+        <input id="npc-name" type="text" placeholder="Имя нового NPC…">
+        <button id="npc-add-btn" class="btn sm primary">+ NPC</button>
+      </div>
+      <div class="hint">Нажмите «🎮», чтобы управлять персонажем и переодевать его через вкладки «IMVU» и «Мои».</div>
+      <div id="people-list" class="card-list"></div>
+    </div>
+
+    <!-- РЕАЛЬНЫЕ НАРЯДЫ IMVU -->
+    <div class="d-pane" id="pane-imvu">
+      <div class="row">
+        <button id="imvu-reload-btn" class="btn sm" style="width:100%">🔄 Загрузить наряды с IMVU</button>
+      </div>
+      <div id="imvu-status" class="hint">Наряды надеваются на текущего управляемого персонажа.</div>
+      <div id="imvu-grid" class="grid-outfits"></div>
+    </div>
+
+    <!-- ВАШИ НАРЯДЫ / МЕБЕЛЬ / КОРОБКИ -->
+    <div class="d-pane" id="pane-mine">
+      <input id="mine-name" type="text" placeholder="Название (необязательно)">
+      <input id="mine-pids" type="text" placeholder="PID или ссылка (можно несколько через пробел)">
+      <div class="row">
+        <select id="mine-gender">
+          <option value="auto">Пол: Авто</option>
+          <option value="male">♂ Муж</option>
+          <option value="female">♀ Жен</option>
+        </select>
+        <select id="mine-kind">
+          <option value="auto">Тип: Авто</option>
+          <option value="avatar">👕 Аватар</option>
+          <option value="furniture">🪑 Мебель</option>
+          <option value="room">🏠 Коробка</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="mine-apply-btn" class="btn sm primary" style="flex:1">Применить</button>
+        <button id="mine-save-btn" class="btn sm" style="flex:1">💾 Сохранить</button>
+      </div>
+      <div class="row">
+        <button id="mine-reset-btn" class="btn sm danger" style="width:100%">↩ Сбросить образ / комнату</button>
+      </div>
+      <div id="mine-status" class="hint">Локальные наборы (работают без покупки).</div>
+      <div id="mine-list" class="card-list"></div>
+    </div>
+
+    <!-- ВХОД В КОМНАТУ И АВТОРИЗАЦИЯ -->
+    <div class="d-pane" id="pane-room">
+      <div class="hint">Комната IMVU</div>
+      <input id="room-input" type="text" placeholder="Ссылка или ID (211802880-163)">
+      <div class="row">
+        <button id="enter-btn" class="btn primary" style="flex:1">Войти</button>
+        <button id="leave-btn" class="btn danger" style="flex:1" disabled>Выйти</button>
+      </div>
+      <hr style="border:none;border-top:1px solid var(--border);margin:6px 0">
+      <div class="hint">Аккаунт IMVU</div>
+      <input id="login-user" type="text" placeholder="Логин">
+      <input id="login-pass" type="password" placeholder="Пароль">
+      <input id="login-2fa" type="text" placeholder="2FA код (если нужен)">
+      <button id="login-btn" class="btn primary">Авторизоваться</button>
+      <div id="auth-status" class="hint"></div>
+    </div>
+  </div>
+</aside>
+
+<!-- Нижняя выдвижная плашка чата -->
+<section id="chat-sheet">
+  <div class="chat-handle" id="chat-handle">
+    <span class="handle-bar"></span>
+    <span class="handle-lbl">Чат</span>
+    <span id="unread-dot" class="unread-dot"></span>
+  </div>
+  <div id="chat-feed"></div>
+  <div class="chat-form">
+    <input id="chat-input" type="text" placeholder="Сообщение…">
+    <button id="chat-send" class="btn sm primary">➤</button>
+  </div>
+</section>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const COLORS = { system: "#9aa0b5", self: "#3ddc84", error: "#f4547c", enter: "#3ddc84", leave: "#f0a45c", update: "#d7b15c" };
+
+  let connected = false, roomId = "", myUid = "";
+  let participants = {};   // uid -> {uid, uname, dname, img_url, asset_url, seat_furni_id, seat_number, isNpc}
+  let localOutfits = [];
+  let imvuOutfits = [];
+  let controlledUid = "";  // На ком сейчас управление
+  let customLooks = {};    // uid -> asset_url (локальные переодевания)
+  let npcCounter = 0;
+
+  // --- Drawer & Chat Sheet ---
+  function toggleDrawer(open) {
+    $("drawer").classList.toggle("open", open);
+    $("drawer-bg").classList.toggle("open", open);
+  }
+  $("burger-btn").addEventListener("click", () => toggleDrawer(true));
+  $("drawer-close").addEventListener("click", () => toggleDrawer(false));
+  $("drawer-bg").addEventListener("click", () => toggleDrawer(false));
+
+  document.querySelectorAll(".d-tab").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".d-tab").forEach(b => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".d-pane").forEach(p => p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane));
+      if (btn.dataset.pane === "imvu" && !imvuOutfits.length) loadImvuOutfits();
+    });
+  });
+
+  let chatOpen = false, dragY = null;
+  function setChatOpen(open) {
+    chatOpen = open;
+    $("chat-sheet").classList.toggle("open", open);
+    if (open) {
+      $("unread-dot").classList.remove("show");
+      $("chat-feed").scrollTop = $("chat-feed").scrollHeight;
+    }
+  }
+  $("chat-handle").addEventListener("click", () => setChatOpen(!chatOpen));
+  $("chat-handle").addEventListener("touchstart", e => { dragY = e.touches[0].clientY; }, { passive: true });
+  $("chat-handle").addEventListener("touchend", e => {
+    if (dragY === null) return;
+    const dy = e.changedTouches[0].clientY - dragY;
+    dragY = null;
+    if (dy < -25) setChatOpen(true);
+    else if (dy > 25) setChatOpen(false);
+  });
+
+  async function apiPost(url, body) {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    return r.json();
+  }
+
+  function appendChat(msg) {
+    const feed = $("chat-feed");
+    const div = document.createElement("div");
+    div.className = "chat-line";
+    const ts = document.createElement("span");
+    ts.className = "chat-ts";
+    ts.textContent = msg.ts || "";
+    div.appendChild(ts);
+    if (msg.kind === "chat" && msg.text.includes("|")) {
+      const i = msg.text.indexOf("|");
+      const w = document.createElement("span");
+      w.className = "chat-who";
+      w.textContent = msg.text.slice(0, i) + ":";
+      const b = document.createElement("span");
+      b.textContent = msg.text.slice(i + 1);
+      div.appendChild(w); div.appendChild(b);
+    } else {
+      const s = document.createElement("span");
+      s.style.color = COLORS[msg.kind] || "#eef0f6";
+      s.textContent = msg.text || "";
+      div.appendChild(s);
+    }
+    feed.appendChild(div);
+    while (feed.children.length > 200) feed.removeChild(feed.firstChild);
+    feed.scrollTop = feed.scrollHeight;
+    if (!chatOpen && msg.kind === "chat") $("unread-dot").classList.add("show");
+  }
+
+  function updateTargetBadge() {
+    const p = participants[controlledUid];
+    const name = !p ? "Вы" : (controlledUid === myUid ? "Вы" : (p.dname || p.uname));
+    $("target-name").textContent = name;
+  }
+
+  function setControlled(uid) {
+    if (!uid || !participants[uid]) return;
+    const prev = controlledUid;
+    controlledUid = uid;
+    updateTargetBadge();
+    renderPeople();
+    if (viewer3D.running && viewer3D.sceneEstablished) {
+      if (prev && prev !== uid && participants[prev]) viewer3D.upsertAvatar(participants[prev], false);
+      viewer3D.upsertAvatar(participants[uid], true);
+      viewer3D.focusAvatar(uid);
+    }
+  }
+
+  function renderPeople() {
+    const box = $("people-list");
+    box.innerHTML = "";
+    const list = Object.values(participants);
+    for (const p of list) {
+      const card = document.createElement("div");
+      card.className = "item-card" + (p.uid === controlledUid ? " controlled" : "");
+      if (p.img_url) {
+        const img = document.createElement("img");
+        img.className = "thumb";
+        img.src = "/api/proxy?url=" + encodeURIComponent(p.img_url);
+        card.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "thumb";
+        ph.textContent = (p.uname || "?").slice(0, 1).toUpperCase();
+        card.appendChild(ph);
+      }
+      const info = document.createElement("div");
+      info.className = "item-info";
+      info.innerHTML = `<div class="item-title">${p.dname || p.uname}${p.isNpc ? " (NPC)" : ""}</div>` +
+                       `<div class="item-sub">Место: ${p.seat_number || 1}${p.uid === controlledUid ? " • Управляется" : ""}</div>`;
+      card.appendChild(info);
+
+      const ctrlBtn = document.createElement("button");
+      ctrlBtn.className = "btn sm" + (p.uid === controlledUid ? " primary" : "");
+      ctrlBtn.textContent = "🎮";
+      ctrlBtn.title = "Управлять";
+      ctrlBtn.addEventListener("click", () => { setControlled(p.uid); toggleDrawer(false); });
+      card.appendChild(ctrlBtn);
+
+      if (p.isNpc) {
+        const del = document.createElement("button");
+        del.className = "btn sm danger";
+        del.textContent = "✕";
+        del.addEventListener("click", () => {
+          delete participants[p.uid];
+          delete customLooks[p.uid];
+          viewer3D.removeAvatar(p.uid);
+          if (controlledUid === p.uid) setControlled(myUid);
+          else renderPeople();
+        });
+        card.appendChild(del);
+      }
+      box.appendChild(card);
+    }
+  }
+
+  // --- NPC ---
+  $("npc-add-btn").addEventListener("click", () => {
+    const name = $("npc-name").value.trim() || ("NPC_" + (++npcCounter));
+    $("npc-name").value = "";
+    const me = participants[myUid] || {};
+    const uid = "npc_" + Date.now().toString(36);
+    const npc = {
+      uid, uname: name, dname: name, img_url: me.img_url || "",
+      asset_url: customLooks[myUid] || me.asset_url || "",
+      seat_furni_id: "0", seat_number: (Object.keys(participants).length % 6) + 1,
+      isNpc: true,
+    };
+    participants[uid] = npc;
+    renderPeople();
+    if (viewer3D.running && viewer3D.sceneEstablished && npc.asset_url) {
+      viewer3D.upsertAvatar(npc, false);
+    }
+    setControlled(uid);
+  });
+
+  // --- Реальные наряды IMVU ---
+  async function loadImvuOutfits() {
+    $("imvu-status").textContent = "Загружаю наряды с IMVU…";
+    try {
+      const data = await (await fetch("/api/imvu_outfits", { cache: "no-store" })).json();
+      if (!data.ok) throw new Error(data.error || "Ошибка");
+      imvuOutfits = data.outfits || [];
+      $("imvu-status").textContent = `Найдено: ${imvuOutfits.length}. Клик наденет на управляемого.`;
+      const grid = $("imvu-grid");
+      grid.innerHTML = "";
+      for (const o of imvuOutfits) {
+        const tile = document.createElement("div");
+        tile.className = "outfit-tile";
+        if (o.image) {
+          const img = document.createElement("img");
+          img.loading = "lazy";
+          img.src = "/api/proxy?url=" + encodeURIComponent(o.image);
+          tile.appendChild(img);
+        }
+        const sp = document.createElement("span");
+        sp.textContent = o.name;
+        tile.appendChild(sp);
+        tile.addEventListener("click", () => applyImvuOutfit(o));
+        grid.appendChild(tile);
+      }
+    } catch (e) {
+      $("imvu-status").textContent = "Ошибка: " + e.message;
+    }
+  }
+  $("imvu-reload-btn").addEventListener("click", loadImvuOutfits);
+
+  async function applyImvuOutfit(o) {
+    if (!viewer3D.running || !viewer3D.sceneEstablished) {
+      $("imvu-status").textContent = "Сначала запустите 3D.";
+      return;
+    }
+    const uid = controlledUid || myUid;
+    $("imvu-status").textContent = `Надеваю «${o.name}»…`;
+    try {
+      let assetUrl = o.asset_url;
+      if (!assetUrl) {
+        const res = await apiPost("/api/tryon", { add: o.pids || [], gender: "auto", uid, replace: true });
+        if (!res.ok) throw new Error(res.error || "Ошибка сборки");
+        assetUrl = res.asset_url;
+      }
+      customLooks[uid] = assetUrl;
+      if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+      $("imvu-status").textContent = `Надето: ${o.name}`;
+    } catch (e) {
+      $("imvu-status").textContent = "Ошибка: " + e.message;
+    }
+  }
+
+  // --- Локальные наряды / Мебель / Коробки ---
+  function renderLocalOutfits() {
+    const box = $("mine-list");
+    box.innerHTML = "";
+    for (const item of localOutfits) {
+      const card = document.createElement("div");
+      card.className = "item-card";
+      const icon = item.kind === "room" ? "🏠" : (item.kind === "furniture" ? "🪑" : "👕");
+      const info = document.createElement("div");
+      info.className = "item-info";
+      info.innerHTML = `<div class="item-title">${icon} ${item.name}</div>` +
+                       `<div class="item-sub">PID: ${(item.pids || []).join(", ")}</div>`;
+      card.appendChild(info);
+
+      const useBtn = document.createElement("button");
+      useBtn.className = "btn sm primary";
+      useBtn.textContent = "▶";
+      useBtn.addEventListener("click", () => applyCustomItem(item.pids.join(" "), item.gender, item.kind));
+      card.appendChild(useBtn);
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn sm danger";
+      delBtn.textContent = "✕";
+      delBtn.addEventListener("click", async () => {
+        const res = await apiPost("/api/local_outfits", { op: "delete", id: item.id });
+        if (res.ok) { localOutfits = res.items; renderLocalOutfits(); }
+      });
+      card.appendChild(delBtn);
+      box.appendChild(card);
+    }
+  }
+
+  async function applyCustomItem(rawPids, gender, kind) {
+    if (!viewer3D.running || !viewer3D.sceneEstablished) {
+      $("mine-status").textContent = "Сначала запустите 3D.";
+      return;
+    }
+    const pids = String(rawPids || "").match(/\d+/g) || [];
+    if (!pids.length) { $("mine-status").textContent = "Введите PID или ссылку."; return; }
+    $("mine-status").textContent = "Применяю…";
+    try {
+      let targetKind = kind;
+      let prod = null;
+      if (kind !== "avatar") {
+        prod = await apiPost("/api/product3d", { pid: pids[0] });
+        if (!prod.ok) throw new Error(prod.error);
+        if (targetKind === "auto") targetKind = prod.kind;
+      }
+      if (targetKind === "room") {
+        viewer3D.swapRoomShell(prod.asset_url, prod.name);
+        $("mine-status").textContent = "Коробка: " + prod.name;
+      } else if (targetKind === "furniture") {
+        viewer3D.addLocalFurniture(prod);
+        $("mine-status").textContent = "Поставлено: " + prod.name;
+      } else {
+        const uid = controlledUid || myUid;
+        let g = gender;
+        if (g === "auto" && prod && (prod.gender === "female" || prod.gender === "male")) g = prod.gender;
+        const res = await apiPost("/api/tryon", { add: pids, gender: g, uid, replace: false });
+        if (!res.ok) throw new Error(res.error);
+        customLooks[uid] = res.asset_url;
+        if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+        $("mine-status").textContent = "Надето на " + $("target-name").textContent;
+      }
+    } catch (e) {
+      $("mine-status").textContent = "Ошибка: " + e.message;
+    }
+  }
+
+  $("mine-apply-btn").addEventListener("click", () => {
+    applyCustomItem($("mine-pids").value, $("mine-gender").value, $("mine-kind").value);
+  });
+  $("mine-save-btn").addEventListener("click", async () => {
+    const pids = ($("mine-pids").value.match(/\d+/g) || []);
+    if (!pids.length) { $("mine-status").textContent = "Введите PID для сохранения."; return; }
+    const name = $("mine-name").value.trim() || ("Набор #" + pids[0]);
+    const res = await apiPost("/api/local_outfits", {
+      op: "add", name, pids, gender: $("mine-gender").value, kind: $("mine-kind").value,
+    });
+    if (res.ok) {
+      localOutfits = res.items;
+      renderLocalOutfits();
+      $("mine-name").value = "";
+      $("mine-pids").value = "";
+      $("mine-status").textContent = "Сохранено в «Мои».";
+    }
+  });
+  $("mine-reset-btn").addEventListener("click", () => {
+    const uid = controlledUid || myUid;
+    delete customLooks[uid];
+    if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+    viewer3D.clearLocalFurniture();
+    viewer3D.restoreOriginalRoom();
+    $("mine-status").textContent = "Сброшено.";
+  });
+
+  // --- ProxyXHR & Жесты ---
+  class ProxyXHR extends XMLHttpRequest {
+    open(method, url, async = true) {
+      let u = (url && url.toString) ? url.toString() : String(url);
+      if (u.startsWith("//")) u = "https:" + u;
+      if (/^https?:\/\//i.test(u)) u = "/api/proxy?url=" + encodeURIComponent(u);
+      return super.open(method, u, async);
+    }
+    setRequestHeader(name, value) {
+      const l = String(name).toLowerCase();
+      if (l === "accept") return super.setRequestHeader("X-Proxy-Accept", value);
+      if (["user-agent","origin","referer","cookie","host","content-length"].includes(l)) return;
+      return super.setRequestHeader(name, value);
+    }
+  }
+
+  class UnifiedGestureAdapter {
+    constructor(canvas, session, scale) {
+      this.canvas = canvas; this.session = session.clone(); this.scale = scale || 1;
+      this.tapThr = 10 * this.scale;
+      this.mDown = false; this.mBtn = 0; this.mStart = null; this.mLast = null; this.mGest = null;
+      this.tId = null; this.tStart = null; this.tLast = null; this.tGest = null; this.pinch = 0;
+      this._bind();
+    }
+    _pol() { return this.session.getCurrentPolicy().deleteLater(); }
+    _pos(cx, cy) {
+      const r = this.canvas.getBoundingClientRect();
+      return { x: (cx - r.left) * this.scale, y: (cy - r.top) * this.scale };
+    }
+    _bind() {
+      this.onCtx = e => e.preventDefault();
+      this.onMD = e => {
+        e.preventDefault(); const p = this._pos(e.clientX, e.clientY);
+        this.mDown = true; this.mBtn = e.button; this.mStart = this.mLast = p; this.mGest = "tap";
+        const pol = this._pol(); pol.handleGestureMouseButton(e.button, true); pol.handleGestureTouchEnterAtRasterCoordinates(p);
+        document.addEventListener("mousemove", this.onMMDoc, true);
+        document.addEventListener("mouseup", this.onMUDoc, true);
+      };
+      this.onMM = e => {
+        if (this.mDown) return;
+        const p = this._pos(e.clientX, e.clientY), prev = this.mLast || p; this.mLast = p;
+        this._pol().handleGestureMoveToRasterCoordinates(p, { x: p.x - prev.x, y: p.y - prev.y }, { x: 0, y: 0 });
+      };
+      this.onMMDoc = e => {
+        if (!this.mDown) return; e.preventDefault();
+        const p = this._pos(e.clientX, e.clientY), prev = this.mLast || p; this.mLast = p;
+        if (this.mGest === "tap" && Math.hypot(p.x - this.mStart.x, p.y - this.mStart.y) > this.tapThr) this.mGest = "drag";
+        if (this.mGest === "drag") this._pol().handleGestureDragToRasterCoordinates(p, { x: p.x - prev.x, y: p.y - prev.y }, { x: 0, y: 0 });
+      };
+      this.onMUDoc = e => {
+        if (!this.mDown) return; e.preventDefault();
+        document.removeEventListener("mousemove", this.onMMDoc, true);
+        document.removeEventListener("mouseup", this.onMUDoc, true);
+        const p = this._pos(e.clientX, e.clientY), pol = this._pol();
+        pol.handleGestureMouseButton(this.mBtn, false); pol.handleGestureTouchLeaveAtRasterCoordinates(p);
+        if (this.mGest === "tap" && this.mBtn === 0) pol.handleGestureTapAtRasterCoordinates(p, 1);
+        this.mDown = false; this.mGest = null;
+      };
+      this.onWh = e => {
+        e.preventDefault();
+        let dy = e.deltaY; if (e.deltaMode === 1) dy *= 16; else if (e.deltaMode === 2) dy *= 256;
+        this._pol().handleGestureZoomByScaleChange(Math.pow(1.2, -dy / 100));
+      };
+      this.onTS = e => {
+        e.preventDefault();
+        if (e.touches.length === 1) {
+          const t = e.touches[0], p = this._pos(t.clientX, t.clientY);
+          this.tId = t.identifier; this.tStart = this.tLast = p; this.tGest = "tap";
+          const pol = this._pol(); pol.handleGestureMouseButton(0, true); pol.handleGestureTouchEnterAtRasterCoordinates(p);
+        } else if (e.touches.length >= 2) {
+          if (this.tId !== null) {
+            const pol = this._pol(); pol.handleGestureMouseButton(0, false);
+            if (this.tLast) pol.handleGestureTouchLeaveAtRasterCoordinates(this.tLast);
+            this.tId = null;
+          }
+          this.pinch = Math.hypot(e.touches[1].clientX - e.touches[0].clientX, e.touches[1].clientY - e.touches[0].clientY) || 1;
+          this.tGest = "pinch";
+        }
+      };
+      this.onTM = e => {
+        e.preventDefault();
+        if (this.tGest === "pinch" && e.touches.length >= 2) {
+          const d = Math.hypot(e.touches[1].clientX - e.touches[0].clientX, e.touches[1].clientY - e.touches[0].clientY);
+          if (this.pinch > 0 && d > 0) { this._pol().handleGestureZoomByScaleChange(d / this.pinch); this.pinch = d; }
+          return;
+        }
+        const t = [...e.touches].find(x => x.identifier === this.tId);
+        if (!t) return;
+        const p = this._pos(t.clientX, t.clientY), prev = this.tLast || p; this.tLast = p;
+        if (this.tGest === "tap" && Math.hypot(p.x - this.tStart.x, p.y - this.tStart.y) > this.tapThr) this.tGest = "drag";
+        if (this.tGest === "drag") this._pol().handleGestureDragToRasterCoordinates(p, { x: p.x - prev.x, y: p.y - prev.y }, { x: 0, y: 0 });
+      };
+      this.onTE = e => {
+        e.preventDefault();
+        if (this.tGest === "pinch") { if (e.touches.length < 2) { this.tGest = null; this.pinch = 0; } return; }
+        const t = [...e.changedTouches].find(x => x.identifier === this.tId);
+        if (!t) return;
+        const p = this._pos(t.clientX, t.clientY), pol = this._pol();
+        pol.handleGestureMouseButton(0, false); pol.handleGestureTouchLeaveAtRasterCoordinates(p);
+        if (this.tGest === "tap") pol.handleGestureTapAtRasterCoordinates(p, 1);
+        this.tId = null; this.tGest = null;
+      };
+      this.canvas.addEventListener("contextmenu", this.onCtx);
+      this.canvas.addEventListener("mousedown", this.onMD);
+      this.canvas.addEventListener("mousemove", this.onMM);
+      this.canvas.addEventListener("wheel", this.onWh, { passive: false });
+      this.canvas.addEventListener("touchstart", this.onTS, { passive: false });
+      this.canvas.addEventListener("touchmove", this.onTM, { passive: false });
+      this.canvas.addEventListener("touchend", this.onTE, { passive: false });
+      this.canvas.addEventListener("touchcancel", this.onTE, { passive: false });
+    }
+    delete() {
+      this.canvas.removeEventListener("contextmenu", this.onCtx);
+      this.canvas.removeEventListener("mousedown", this.onMD);
+      this.canvas.removeEventListener("mousemove", this.onMM);
+      this.canvas.removeEventListener("wheel", this.onWh);
+      this.canvas.removeEventListener("touchstart", this.onTS);
+      this.canvas.removeEventListener("touchmove", this.onTM);
+      this.canvas.removeEventListener("touchend", this.onTE);
+      this.canvas.removeEventListener("touchcancel", this.onTE);
+      document.removeEventListener("mousemove", this.onMMDoc, true);
+      document.removeEventListener("mouseup", this.onMUDoc, true);
+      try { this.session.delete(); } catch {}
+    }
+  }
+
+  let nsPromise = null;
+  function loadNS(onProg) {
+    if (nsPromise) return nsPromise;
+    nsPromise = (async () => {
+      if (!window.loadNorthstar) {
+        onProg("Загрузка Northstar.load.js…", 10);
+        await new Promise((res, rej) => {
+          const s = document.createElement("script");
+          s.src = "/engine/Northstar.load.js"; s.onload = res; s.onerror = rej;
+          document.head.appendChild(s);
+        });
+      }
+      onProg("Компиляция northstar_api.wasm…", 25);
+      return window.loadNorthstar({
+        northstarUrl: "/engine/Northstar.min.js",
+        apiJsUrl: "/engine/northstar_api.min.js",
+        wasmUrl: "/engine/northstar_api.wasm",
+      });
+    })().catch(e => { nsPromise = null; throw e; });
+    return nsPromise;
+  }
+
+  // --- 3D Viewer ---
+  const viewer3D = {
+    NS: null, running: false, starting: false, sceneEstablished: false,
+    showSeats: true, scale: 1, lastSceneData: null, customRoom: false,
+    localFurnis: [], furniSeq: 0, inhabited: {}, labelNodes: {},
+    canvas: null, gl: null, net: null, pTimer: null, fTimer: null,
+    session: null, policy: null, cursorDel: null, gesture: null, ro: null,
+
+    setProg(txt, pct) {
+      const box = $("progress");
+      if (pct === null) { box.classList.remove("open"); return; }
+      box.classList.add("open");
+      $("progress-text").textContent = txt;
+      $("progress-fill").style.width = Math.max(0, Math.min(100, pct)) + "%";
+    },
+
+    updateUI() {
+      $("start3d-btn").disabled = !connected || this.running || this.starting;
+      $("idle").classList.toggle("hidden", this.running || this.starting);
+      const show = this.running ? "inline-flex" : "none";
+      $("focus-btn").style.display = show;
+      $("seats-btn").style.display = show;
+      $("stop3d-btn").style.display = show;
+      if (!connected) $("idle-sub").textContent = "Откройте ☰ → «⚙ Вход», чтобы войти в комнату.";
+      else $("idle-sub").textContent = `Комната ${roomId} готова. Нажмите «Запустить 3D».`;
+    },
+
+    async start() {
+      if (this.running || this.starting || !connected) return;
+      this.starting = true; this.sceneEstablished = false; this.inhabited = {};
+      this.updateUI();
+      try {
+        this.setProg("Загрузка сцены…", 5);
+        const sd = await (await fetch("/api/scene3d", { cache: "no-store" })).json();
+        if (!sd.ok) throw new Error(sd.error);
+        this.lastSceneData = sd;
+        this.NS = await loadNS((t, p) => this.setProg(t, p));
+        if (!this.starting) return;
+
+        const mode = $("scale-sel").value;
+        this.scale = mode === "auto" ? Math.min(window.devicePixelRatio || 1, 2) : (parseFloat(mode) || 1);
+
+        const host = $("canvas-host"); host.innerHTML = "";
+        const c = document.createElement("canvas");
+        c.id = "ns-canvas-" + Date.now(); c.tabIndex = 0;
+        host.appendChild(c); this.canvas = c;
+
+        const NS = this.NS;
+        this.net = new NS.XHRNetwork(ProxyXHR);
+        this.pTimer = new NS.PreciseTimer();
+        this.fTimer = new NS.RequestAnimationFrameTimer();
+        const isMob = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+        this.fTimer.setTargetFrameRate(isMob ? 30 : 60);
+
+        this.gl = new NS.WebGL2(c.id);
+        const gfx = new NS.WebGLGraphicsConduit(this.gl).deleteLater();
+        const http = new NS.HttpConduit(this.net).deleteLater();
+        const svc = NS.createServiceProvider(http.getForwarder().deleteLater(), this.pTimer, $("sound-cb").checked, false, true).deleteLater();
+        const ui = new NS.UIReal(gfx.acquireGfxRenderer().deleteLater()).deleteLater();
+
+        this.session = NS.Session3dAggregate.create(svc, ui, gfx, http, sd.polaris_url, 8, 8, this.scale, 0, 0, 1, 1);
+        this.policy = this.session.acquirePolicyChat();
+        this.policy.setEditBehaviorMode(NS.BehaviorMode.PREVIEW);
+
+        const chatDel = NS.ChatDelegate.implement({
+          changedPrimaryAvatarSeat: seat => {
+            if (!seat) return;
+            const fid = String(seat.furnitureInstanceId ?? "0");
+            const num = Number(seat.seatNumber ?? 1);
+            if (controlledUid === myUid) {
+              apiPost("/api/action", { action: "change_seat", seat_furni_id: fid, seat_number: num });
+            } else if (participants[controlledUid]) {
+              participants[controlledUid].seat_furni_id = fid;
+              participants[controlledUid].seat_number = num;
+              renderPeople();
+            }
+          },
+          changedPreviewAvatarSeat: () => {},
+          avatarSelected: () => {},
+          updatedChatLabels: l => this._updateLabels(l),
+          seatIconWasClicked: () => {},
+          seatIconsWereDisplayed: () => {},
+          changedPrimaryAvatarScreenVisibility: () => {},
+          changedPrimaryAvatarScreenLocation: () => {},
+          loaderStatsOutput: () => {},
+          firstFrameRendered: () => {},
+          videoIconWasClicked: () => {},
+          modifiedFurniture: () => {},
+          updatedFurniture: () => {},
+        });
+        this.policy.setChatDelegate(chatDel); chatDel.delete();
+
+        this.cursorDel = NS.CursorDelegate.implement({
+          changedCursor: cur => {
+            if (this.canvas) this.canvas.style.cursor = (cur === NS.Cursor.POINTER || cur === NS.Cursor.CROSSHAIRS) ? "pointer" : "grab";
+          }
+        });
+        this.policy.setCursorDelegate(this.cursorDel);
+        this.gesture = new UnifiedGestureAdapter(c, this.session, this.scale);
+        this.ro = new ResizeObserver(() => this.resize()); this.ro.observe(host);
+        this.resize();
+
+        this.fTimer.onUpdate(dt => {
+          if (!this.session) return;
+          try { this.session.tickByDeltaSeconds(dt); this.session.processCompletions(); } catch {}
+        });
+        this.fTimer.run();
+
+        this.running = true; this.starting = false; this.updateUI();
+        this._establish(sd.scene_spec, sd.avatar_lights);
+      } catch (e) {
+        appendChat({ ts: "--:--", kind: "error", text: "3D ошибка: " + e.message });
+        this.stop();
+      }
+    },
+
+    _establish(spec, avatarLights) {
+      const NS = this.NS, isMob = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const pCfg = new NS.PolicyConfig().deleteLater();
+      pCfg.setQualityDesktopHigh();
+      pCfg.setColorBackground(0.06, 0.07, 0.1, 1.0);
+      pCfg.useAntiAlias = false;
+      pCfg.disallowUseOfLightsOnAvatars = !avatarLights;
+      if (pCfg.setUseTeSe) pCfg.setUseTeSe(true);
+      if (pCfg.setAllowCompressionEtc2) pCfg.setAllowCompressionEtc2(true);
+
+      const cCfg = new NS.ChatConfig().deleteLater();
+      cCfg.moderateTextureDemand = isMob; cCfg.useAntiAlias = false;
+      cCfg.enableStudioCameraSetup = true; cCfg.seatSelectorScale = isMob ? 1.15 : 1.0;
+
+      const joinAll = () => {
+        if (this.sceneEstablished || !this.running) return;
+        this.sceneEstablished = true;
+        for (const p of Object.values(participants)) {
+          this.upsertAvatar(p, p.uid === controlledUid);
+        }
+      };
+      const comp = NS.LoadCompletion.implement({
+        onProgress: p => this.setProg(`Загрузка 3D: ${Math.round((p || 0) * 100)}%`, 40 + (p || 0) * 60),
+        onRoomReady: joinAll,
+        onCriticalAssetsReady: joinAll,
+        onAllActionsReady: () => {},
+        onAllAssetsFinished: () => { joinAll(); this.setProg("", null); },
+        onCriticalAssetFailure: (c, s, sum) => { appendChat({ ts: "--:--", kind: "error", text: "3D asset: " + sum }); this.setProg("", null); },
+        onNonCriticalAssetFailure: () => {},
+      }).deleteLater();
+
+      this.policy.establishScene(spec, pCfg, cCfg, comp);
+      this.policy.setSeatSelectorsEnabled(this.showSeats);
+    },
+
+    resize() {
+      if (!this.canvas || !this.session) return;
+      const host = $("canvas-host"), w = host.clientWidth, h = host.clientHeight;
+      if (w <= 0 || h <= 0) return;
+      this.canvas.width = Math.round(w * this.scale);
+      this.canvas.height = Math.round(h * this.scale);
+      try { this.session.setCanvasSize(w, h, this.scale, w, h, 0, 0, 1, 1); } catch {}
+    },
+
+    upsertAvatar(p, moveCam = false) {
+      if (!this.running || !this.policy || !this.NS || !this.sceneEstablished || !p) return;
+      const cid = String(p.uid);
+      const assetUrl = customLooks[cid] || p.asset_url;
+      if (!assetUrl) return;
+      const role = cid === controlledUid ? this.NS.OptionAvatarRole.PRIMARY : this.NS.OptionAvatarRole.OTHER;
+      const seat = { furnitureInstanceId: String(p.seat_furni_id ?? "0"), seatNumber: Number(p.seat_number ?? 1) };
+      const key = `${assetUrl}|${seat.furnitureInstanceId}|${seat.seatNumber}|${role === this.NS.OptionAvatarRole.PRIMARY}`;
+      if (this.inhabited[cid] === key) return;
+      this.inhabited[cid] = key;
+      const comp = this.NS.AsyncCompletion.implement({ onSuccess: () => {}, onFailure: () => {} }).deleteLater();
+      try { this.policy.inhabitAvatar(cid, assetUrl, seat, role, !!moveCam, comp); } catch {}
+    },
+
+    removeAvatar(uid) {
+      delete this.inhabited[uid];
+      try { this.policy?.vacateAvatar(String(uid)); } catch {}
+      if (this.labelNodes[uid]) { this.labelNodes[uid].remove(); delete this.labelNodes[uid]; }
+    },
+
+    playTrigger(uid, trig) {
+      if (!this.running || !this.policy || !this.NS || !this.inhabited[uid]) return;
+      try {
+        const comp = this.NS.AsyncCompletionLoad.implement({
+          onStartLoad:()=>{}, onLoadSuccess:()=>{}, onLoadFailure:()=>{}, onSuccess:()=>{}, onFailure:()=>{}
+        }).deleteLater();
+        this.policy.playTriggerActionOnParticipant(String(uid), trig.toLowerCase(), comp);
+      } catch {}
+    },
+
+    focusAvatar(uid) {
+      try { this.policy?.focusOnAvatar(String(uid || controlledUid || myUid), true); } catch {}
+    },
+
+    addLocalFurniture(prod) {
+      if (!this.policy || !this.NS) return;
+      const fid = "loc-f-" + (++this.furniSeq);
+      let node = "";
+      try { node = this.policy.getNearestTargetFurnitureNodeIdWithoutAsset(prod.asset_url) || ""; } catch {}
+      if (!node) node = "furniture.Floor.01";
+      const comp = this.NS.AsyncCompletion.implement({ onSuccess: () => {}, onFailure: () => {} }).deleteLater();
+      this.policy.addFurnitureItem(prod.asset_url, fid, "", node, Number(prod.category_id || 0), null, false, false, true, true, comp);
+      this.localFurnis.push(fid);
+    },
+
+    clearLocalFurniture() {
+      if (!this.policy || !this.NS) return;
+      for (const fid of this.localFurnis) {
+        try {
+          const cb = this.NS.AsyncResultParticipantOnSeatList.implement({ onSuccess:()=>{}, onFailure:()=>{} }).deleteLater();
+          this.policy.removeFurnitureItem(fid, cb);
+        } catch {}
+      }
+      this.localFurnis = [];
+    },
+
+    swapRoomShell(roomAssetUrl, label) {
+      if (!this.lastSceneData || !this.policy) return;
+      this.sceneEstablished = false; this.inhabited = {}; this.localFurnis = []; this.customRoom = true;
+      const spec = { ...this.lastSceneData.scene_spec, roomAssetUrl, furnitureSpecs: [], participantSpecs: [] };
+      this._establish(spec, this.lastSceneData.avatar_lights);
+    },
+
+    restoreOriginalRoom() {
+      if (!this.customRoom || !this.lastSceneData || !this.policy) return;
+      this.sceneEstablished = false; this.inhabited = {}; this.localFurnis = []; this.customRoom = false;
+      this._establish(this.lastSceneData.scene_spec, this.lastSceneData.avatar_lights);
+    },
+
+    _updateLabels(labels) {
+      const box = $("labels");
+      if (!labels) return;
+      const seen = new Set();
+      for (const [cid, pos] of Object.entries(labels)) {
+        seen.add(cid);
+        let el = this.labelNodes[cid];
+        if (!el) {
+          el = document.createElement("div");
+          box.appendChild(el); this.labelNodes[cid] = el;
+        }
+        el.className = "v-label" + (cid === controlledUid ? " active" : "");
+        const p = participants[cid];
+        el.textContent = p ? (p.dname || p.uname) : cid;
+        const ok = pos && typeof pos.pixelX === "number" && pos.pixelX > -50 && pos.pixelY > -50 && (pos.relativeDepth === undefined || pos.relativeDepth > 0);
+        el.style.display = ok ? "block" : "none";
+        if (ok) { el.style.left = Math.round(pos.pixelX) + "px"; el.style.top = Math.round(pos.pixelY) + "px"; }
+      }
+      for (const cid of Object.keys(this.labelNodes)) {
+        if (!seen.has(cid)) { this.labelNodes[cid].remove(); delete this.labelNodes[cid]; }
+      }
+    },
+
+    stop() {
+      this.starting = false; this.running = false; this.sceneEstablished = false;
+      this.inhabited = {}; this.localFurnis = []; this.customRoom = false;
+      try { this.ro?.disconnect(); } catch {}
+      try { this.fTimer?.stop(); this.fTimer?.delete(); } catch {}
+      try { this.gesture?.delete(); } catch {}
+      try { this.policy?.delete(); } catch {}
+      try { this.cursorDel?.delete(); } catch {}
+      try { this.session?.delete(); } catch {}
+      try { this.gl?.delete(); } catch {}
+      try { this.net?.delete(); } catch {}
+      try { this.pTimer?.delete(); } catch {}
+      try { this.NS?.flushPendingDeletes?.(); } catch {}
+      this.ro = this.fTimer = this.gesture = this.policy = this.cursorDel = this.session = this.gl = this.net = this.pTimer = this.canvas = null;
+      $("canvas-host").innerHTML = ""; $("labels").innerHTML = ""; this.labelNodes = {};
+      this.setProg("", null); this.updateUI();
+    }
+  };
+
+  $("start3d-btn").addEventListener("click", () => viewer3D.start());
+  $("stop3d-btn").addEventListener("click", () => viewer3D.stop());
+  $("focus-btn").addEventListener("click", () => viewer3D.focusAvatar());
+  $("seats-btn").addEventListener("click", () => {
+    viewer3D.showSeats = !viewer3D.showSeats;
+    $("seats-btn").classList.toggle("active", viewer3D.showSeats);
+    try { viewer3D.policy?.setSeatSelectorsEnabled(viewer3D.showSeats); } catch {}
+  });
+
+  // --- Чат, комната, логин ---
+  function sendChat() {
+    const inp = $("chat-input"), txt = inp.value.trim();
+    if (!txt) return;
+    inp.value = "";
+    apiPost("/api/action", { action: "send_chat", text: txt });
+  }
+  $("chat-send").addEventListener("click", sendChat);
+  $("chat-input").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
+
+  $("enter-btn").addEventListener("click", () => {
+    apiPost("/api/action", { action: "enter_room", room: $("room-input").value.trim() });
+    toggleDrawer(false);
+  });
+  $("leave-btn").addEventListener("click", () => apiPost("/api/action", { action: "leave_room" }));
+  $("login-btn").addEventListener("click", () => {
+    $("auth-status").textContent = "Отправляю…";
+    apiPost("/api/action", {
+      action: "login",
+      username: $("login-user").value.trim(),
+      password: $("login-pass").value.trim(),
+      twofa: $("login-2fa").value.trim(),
+    });
+  });
+
+  function applyState(conn, rid) {
+    const prev = roomId;
+    connected = conn; roomId = rid || "";
+    $("enter-btn").disabled = conn;
+    $("leave-btn").disabled = !conn;
+    $("drawer-room").textContent = conn ? `🟢 Комната ${rid}` : "⚪ Не в комнате";
+    if (viewer3D.running && (!conn || (prev && rid !== prev))) viewer3D.stop();
+    viewer3D.updateUI();
+  }
+
+  async function init() {
+    const st = await (await fetch("/api/state", { cache: "no-store" })).json();
+    myUid = st.user_id || "";
+    if (!controlledUid) controlledUid = myUid;
+    if (st.last_room) $("room-input").value = st.last_room;
+    $("auth-status").textContent = st.auth_status || "";
+    localOutfits = st.local_outfits || [];
+    renderLocalOutfits();
+    participants = st.participants || {};
+    renderPeople(); updateTargetBadge();
+    $("chat-feed").innerHTML = "";
+    (st.chat_history || []).forEach(appendChat);
+    applyState(!!st.connected, st.room_id);
+
+    const es = new EventSource("/api/events");
+    es.addEventListener("chat", e => appendChat(JSON.parse(e.data)));
+    es.addEventListener("state", e => { const d = JSON.parse(e.data); applyState(!!d.connected, d.room_id); });
+    es.addEventListener("auth", e => {
+      const d = JSON.parse(e.data);
+      $("auth-status").textContent = d.message || "";
+      if (d.user_id) { myUid = d.user_id; if (!controlledUid) controlledUid = myUid; }
+    });
+    es.addEventListener("part_clear", () => {
+      for (const uid of Object.keys(participants)) {
+        if (!participants[uid].isNpc) { viewer3D.removeAvatar(uid); delete participants[uid]; }
+      }
+      renderPeople();
+    });
+    es.addEventListener("part_upsert", e => {
+      const p = JSON.parse(e.data);
+      participants[p.uid] = p;
+      if (!controlledUid && p.uid === myUid) controlledUid = myUid;
+      renderPeople(); updateTargetBadge();
+      viewer3D.upsertAvatar(p, false);
+    });
+    es.addEventListener("part_remove", e => {
+      const d = JSON.parse(e.data);
+      delete participants[d.uid];
+      viewer3D.removeAvatar(d.uid);
+      if (controlledUid === d.uid) setControlled(myUid);
+      else renderPeople();
+    });
+    es.addEventListener("part_seat", e => {
+      const d = JSON.parse(e.data);
+      if (participants[d.uid]) {
+        participants[d.uid].seat_furni_id = d.seat_furni_id;
+        participants[d.uid].seat_number = d.seat_number;
+        viewer3D.upsertAvatar(participants[d.uid], false);
+        renderPeople();
+      }
+    });
+    es.addEventListener("part_trigger", e => {
+      const d = JSON.parse(e.data);
+      viewer3D.playTrigger(d.uid, d.trigger);
+    });
+  }
+
+  window.addEventListener("beforeunload", () => viewer3D.stop());
+  init();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class ReusableServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def run_server(port: int = DEFAULT_PORT):
+    state = AppState()
+    client = ImvuClient(state)
+    proxy = AssetProxyCache()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code: int, ctype: str, body: bytes, extra: dict | None = None, cc: str = "no-store"):
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", cc)
+                if extra:
+                    for k, v in extra.items():
+                        if k.lower() not in ("content-type", "content-length", "cache-control"):
+                            self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def _send_json(self, obj: dict, code: int = 200):
+            self._send(code, "application/json; charset=utf-8", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+        def _read_json(self) -> dict:
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path in ("/", "/index.html"):
+                self._send(200, "text/html; charset=utf-8", WEB_HTML.encode("utf-8"))
+            elif path == "/api/state":
+                self._send_json(state.snapshot())
+            elif path == "/api/scene3d":
+                self._send_json(client.fetch_scene3d_sync())
+            elif path == "/api/imvu_outfits":
+                self._send_json(client.fetch_imvu_outfits_sync())
+            elif path.startswith("/engine/"):
+                code, mime, body = proxy.get_engine_file(path[len("/engine/"):])
+                self._send(code, mime, body, cc="public, max-age=86400" if code == 200 else "no-store")
+            elif path == "/api/proxy":
+                qs = parse_qs(parsed.query)
+                target = (qs.get("url") or [""])[0]
+                acc = self.headers.get("X-Proxy-Accept") or self.headers.get("Accept", "")
+                extra = {k: self.headers[k] for k in ("X-Mesh-Quality-Hint", "X-Imvu-Application") if self.headers.get(k)}
+                code, hdrs, body = proxy.proxy_get(target, acc, extra)
+                self._send(code, hdrs.get("Content-Type", "application/octet-stream"), body, extra=hdrs)
+            elif path == "/api/events":
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                except OSError:
+                    return
+                q = state.subscribe()
+                try:
+                    self.wfile.write(b": ok\n\n")
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            item = q.get(timeout=15)
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            continue
+                        if item is None:
+                            break
+                        ev, payload = item
+                        self.wfile.write(f"event: {ev}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                finally:
+                    state.unsubscribe(q)
+            else:
+                self._send(404, "text/plain", b"Not Found")
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            try:
+                data = self._read_json()
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+                return
+
+            if path == "/api/action":
+                act = data.get("action")
+                if act == "enter_room":
+                    client.enter_room(str(data.get("room", "")))
+                elif act == "leave_room":
+                    client.leave_room()
+                elif act == "send_chat":
+                    client.send_chat(str(data.get("text", "")))
+                elif act == "change_seat":
+                    client.change_seat_async(str(data.get("seat_furni_id", "0")), _safe_int(data.get("seat_number", 1), 1))
+                elif act == "login":
+                    def _login():
+                        kind, msg, cfg = sync_login(
+                            str(data.get("username", "")).strip(),
+                            str(data.get("password", "")).strip(),
+                            str(data.get("twofa", "")).strip() or None,
+                        )
+                        uid = None
+                        if cfg:
+                            save_config(cfg)
+                            client.config = cfg
+                            uid = str(cfg["user_id"])
+                        state.set_auth(kind, msg, uid)
+                    threading.Thread(target=_login, daemon=True).start()
+                self._send_json({"ok": True})
+
+            elif path == "/api/tryon":
+                add_pids = parse_product_ids(" ".join(str(x) for x in (data.get("add") or [])))
+                res = client.try_on_sync(
+                    add_pids,
+                    gender=str(data.get("gender", "auto")),
+                    target_uid=str(data.get("uid", "")),
+                    replace=bool(data.get("replace", False)),
+                )
+                self._send_json(res)
+
+            elif path == "/api/product3d":
+                self._send_json(client.fetch_product_3d_sync(str(data.get("pid", ""))))
+
+            elif path == "/api/local_outfits":
+                items = load_local_outfits()
+                op = data.get("op")
+                if op == "add":
+                    items.insert(0, {
+                        "id": uuid.uuid4().hex[:8],
+                        "name": str(data.get("name", "Набор")),
+                        "pids": parse_product_ids(" ".join(str(x) for x in (data.get("pids") or []))),
+                        "gender": str(data.get("gender", "auto")),
+                        "kind": str(data.get("kind", "auto")),
+                    })
+                    save_local_outfits(items)
+                elif op == "delete":
+                    items = [x for x in items if x.get("id") != data.get("id")]
+                    save_local_outfits(items)
+                self._send_json({"ok": True, "items": items})
+            else:
+                self._send(404, "text/plain", b"Not Found")
+
+    srv = ReusableServer(("0.0.0.0", port), Handler)
+    local_ip = get_local_ip()
+    print(f"IMVU 3D Web запущен:")
+    print(f"  ПК:      http://127.0.0.1:{port}")
+    print(f"  Телефон: http://{local_ip}:{port}")
+    try:
+        webbrowser.open(f"http://127.0.0.1:{port}")
+    except Exception:
+        pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        client.leave_room()
+        srv.shutdown()
 
 
 if __name__ == "__main__":
@@ -1433,4 +2399,4 @@ if __name__ == "__main__":
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
-    sys.exit(main())
+    run_server(DEFAULT_PORT)
