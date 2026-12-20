@@ -632,18 +632,18 @@ class ImvuClient:
         return {"ok": True, "outfits": outfits}
 
     def try_on_sync(self, add_pids: list[str], gender: str = "auto",
-                    target_uid: str = "", replace: bool = False) -> dict:
+                    target_uid: str = "", replace: bool = False,
+                    look_url: str = "") -> dict:
         self.config = self.config or load_config()
         if not self.config:
             return {"ok": False, "error": "Нет авторизации."}
         uid = str(target_uid or self.config.get("user_id", "")).strip()
         hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
 
-        # Если нужно надеть полный набор PID (например, сохранённый IMVU-наряд)
-        if replace and add_pids:
-            look_url = f"https://api.imvu.com/look_model/look_model-look-{','.join(add_pids)}"
+        if replace and (look_url or add_pids):
+            clean_url = look_url if (look_url and "/look/" in look_url) else f"https://api.imvu.com/look/{','.join(add_pids)}"
             try:
-                r = requests.get(look_url, headers=hdrs, timeout=12)
+                r = requests.get(clean_url, headers=hdrs, timeout=12)
                 if r.status_code == 200:
                     denorm = r.json().get("denormalized", {})
                     for v in denorm.values():
@@ -1114,7 +1114,7 @@ WEB_HTML = r"""<!DOCTYPE html>
   .bar-bg { height: 4px; background: var(--panel2); border-radius: 2px; overflow: hidden; }
   .bar-fill { height: 100%; width: 0%; background: var(--accent); transition: width .15s; }
 
-  /* Стартовый экран 3D (выбор грузить / не грузить) */
+  /* Стартовый экран 3D */
   #idle {
     position: fixed; inset: 0; z-index: 10;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -1202,6 +1202,23 @@ WEB_HTML = r"""<!DOCTYPE html>
   .outfit-tile img { width: 100%; aspect-ratio: 1/1; object-fit: contain; border-radius: 7px; background: var(--bg); }
   .outfit-tile span { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+  /* Панель 3D-редактора мебели */
+  .edit-bar {
+    position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%);
+    max-width: calc(100% - 16px); z-index: 22;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 6px; backdrop-filter: blur(12px);
+    display: none; align-items: center; gap: 5px; flex-wrap: wrap;
+    justify-content: center;
+  }
+  .edit-bar.open { display: flex; }
+  .edit-bar .btn.sm { min-width: 36px; height: 34px; padding: 0 9px; font-size: 14px; }
+  .edit-bar .btn.sm.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .edit-fid {
+    font-size: 11px; color: var(--muted); padding: 0 6px;
+    max-width: 110px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
   /* Нижняя всплывающая плашка мини-чата */
   #chat-sheet {
     position: fixed; left: 50%; bottom: 0; transform: translateX(-50%);
@@ -1210,18 +1227,18 @@ WEB_HTML = r"""<!DOCTYPE html>
     border-radius: 14px 14px 0 0; backdrop-filter: blur(12px);
     display: flex; flex-direction: column;
     transition: height .22s ease;
-    height: 36px;
+    height: 32px;
     padding-bottom: env(safe-area-inset-bottom);
   }
   #chat-sheet.open { height: min(46dvh, 360px); }
   .chat-handle {
-    height: 36px; flex-shrink: 0; cursor: pointer;
-    display: flex; align-items: center; justify-content: center; gap: 8px;
+    position: relative; height: 32px; flex-shrink: 0; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
     user-select: none; touch-action: none;
   }
-  .handle-bar { width: 42px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.28); }
-  .handle-lbl { font-size: 12px; color: var(--muted); }
+  .handle-bar { width: 46px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.32); }
   .unread-dot {
+    position: absolute; right: 14px;
     width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: none;
   }
   .unread-dot.show { display: inline-block; }
@@ -1249,6 +1266,7 @@ WEB_HTML = r"""<!DOCTYPE html>
   <div class="spacer"></div>
   <button id="focus-btn" class="icon-btn" style="display:none" title="Камера на управляемого">🎯</button>
   <button id="seats-btn" class="icon-btn active" style="display:none" title="Показать/скрыть места">🪑</button>
+  <button id="edit-btn" class="icon-btn" style="display:none" title="Редактор мебели">🛠</button>
   <button id="stop3d-btn" class="icon-btn danger" style="display:none" title="Выключить 3D">⏹</button>
 </div>
 
@@ -1313,9 +1331,9 @@ WEB_HTML = r"""<!DOCTYPE html>
       <input id="mine-pids" type="text" placeholder="PID или ссылка (можно несколько через пробел)">
       <div class="row">
         <select id="mine-gender">
-          <option value="auto">Пол: Авто</option>
-          <option value="male">♂ Муж</option>
-          <option value="female">♀ Жен</option>
+          <option value="auto">База: Текущий</option>
+          <option value="male">♂ Пустой (М)</option>
+          <option value="female">♀ Пустой (Ж)</option>
         </select>
         <select id="mine-kind">
           <option value="auto">Тип: Авто</option>
@@ -1354,11 +1372,23 @@ WEB_HTML = r"""<!DOCTYPE html>
   </div>
 </aside>
 
+<!-- Панель 3D-редактора -->
+<div id="edit-bar" class="edit-bar">
+  <span id="edit-fid" class="edit-fid">Тап по мебели</span>
+  <button class="btn sm" data-gizmo="DISABLED" title="Без гизмо (перенос по узлам)">✋</button>
+  <button class="btn sm active" data-gizmo="TRANSLATE" title="Сдвиг (XYZ)">✥</button>
+  <button class="btn sm" data-gizmo="ROTATE_Y_ONLY" title="Поворот (Y)">↻</button>
+  <button class="btn sm" data-gizmo="ROTATE" title="3D Поворот">🌐</button>
+  <button class="btn sm" data-gizmo="SCALE" title="Размер">⤢</button>
+  <button id="edit-focus-btn" class="btn sm" title="Камера на предмет" disabled>🎯</button>
+  <button id="edit-reset-btn" class="btn sm" title="Сбросить трансформацию" disabled>↺</button>
+  <button id="edit-del-btn" class="btn sm danger" title="Удалить предмет" disabled>🗑</button>
+</div>
+
 <!-- Нижняя выдвижная плашка чата -->
 <section id="chat-sheet">
   <div class="chat-handle" id="chat-handle">
     <span class="handle-bar"></span>
-    <span class="handle-lbl">Чат</span>
     <span id="unread-dot" class="unread-dot"></span>
   </div>
   <div id="chat-feed"></div>
@@ -1374,11 +1404,11 @@ WEB_HTML = r"""<!DOCTYPE html>
   const COLORS = { system: "#9aa0b5", self: "#3ddc84", error: "#f4547c", enter: "#3ddc84", leave: "#f0a45c", update: "#d7b15c" };
 
   let connected = false, roomId = "", myUid = "";
-  let participants = {};   // uid -> {uid, uname, dname, img_url, asset_url, seat_furni_id, seat_number, isNpc}
+  let participants = {};
   let localOutfits = [];
   let imvuOutfits = [];
-  let controlledUid = "";  // На ком сейчас управление
-  let customLooks = {};    // uid -> asset_url (локальные переодевания)
+  let controlledUid = "";
+  let customLooks = {};
   let npcCounter = 0;
 
   // --- Drawer & Chat Sheet ---
@@ -1468,8 +1498,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     renderPeople();
     if (viewer3D.running && viewer3D.sceneEstablished) {
       if (prev && prev !== uid && participants[prev]) viewer3D.upsertAvatar(participants[prev], false);
-      viewer3D.upsertAvatar(participants[uid], true);
-      viewer3D.focusAvatar(uid);
+      viewer3D.upsertAvatar(participants[uid], false);
     }
   }
 
@@ -1582,7 +1611,9 @@ WEB_HTML = r"""<!DOCTYPE html>
     try {
       let assetUrl = o.asset_url;
       if (!assetUrl) {
-        const res = await apiPost("/api/tryon", { add: o.pids || [], gender: "auto", uid, replace: true });
+        const res = await apiPost("/api/tryon", {
+          add: o.pids || [], gender: "auto", uid, replace: true, look_url: o.look_url || ""
+        });
         if (!res.ok) throw new Error(res.error || "Ошибка сборки");
         assetUrl = res.asset_url;
       }
@@ -1711,7 +1742,8 @@ WEB_HTML = r"""<!DOCTYPE html>
       this.canvas = canvas; this.session = session.clone(); this.scale = scale || 1;
       this.tapThr = 10 * this.scale;
       this.mDown = false; this.mBtn = 0; this.mStart = null; this.mLast = null; this.mGest = null;
-      this.tId = null; this.tStart = null; this.tLast = null; this.tGest = null; this.pinch = 0;
+      this.tId = null; this.tStart = null; this.tLast = null; this.tGest = null;
+      this.pinch = 0; this.pinchMid = null;
       this._bind();
     }
     _pol() { return this.session.getCurrentPolicy().deleteLater(); }
@@ -1765,15 +1797,31 @@ WEB_HTML = r"""<!DOCTYPE html>
             if (this.tLast) pol.handleGestureTouchLeaveAtRasterCoordinates(this.tLast);
             this.tId = null;
           }
-          this.pinch = Math.hypot(e.touches[1].clientX - e.touches[0].clientX, e.touches[1].clientY - e.touches[0].clientY) || 1;
+          const t0 = e.touches[0], t1 = e.touches[1];
+          this.pinch = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY) || 1;
+          this.pinchMid = this._pos((t0.clientX + t1.clientX) / 2, (t0.clientY + t1.clientY) / 2);
           this.tGest = "pinch";
+          const pol = this._pol();
+          pol.handleGestureMouseButton(2, true);
+          pol.handleGestureTouchEnterAtRasterCoordinates(this.pinchMid);
         }
       };
       this.onTM = e => {
         e.preventDefault();
         if (this.tGest === "pinch" && e.touches.length >= 2) {
-          const d = Math.hypot(e.touches[1].clientX - e.touches[0].clientX, e.touches[1].clientY - e.touches[0].clientY);
-          if (this.pinch > 0 && d > 0) { this._pol().handleGestureZoomByScaleChange(d / this.pinch); this.pinch = d; }
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const mid = this._pos((t0.clientX + t1.clientX) / 2, (t0.clientY + t1.clientY) / 2);
+          const pol = this._pol();
+          if (this.pinchMid) {
+            const d = { x: mid.x - this.pinchMid.x, y: mid.y - this.pinchMid.y };
+            pol.handleGestureDragToRasterCoordinates(mid, d, { x: 0, y: 0 });
+          }
+          this.pinchMid = mid;
+          const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+          if (this.pinch > 0 && dist > 0) {
+            pol.handleGestureZoomByScaleChange(dist / this.pinch);
+            this.pinch = dist;
+          }
           return;
         }
         const t = [...e.touches].find(x => x.identifier === this.tId);
@@ -1784,7 +1832,15 @@ WEB_HTML = r"""<!DOCTYPE html>
       };
       this.onTE = e => {
         e.preventDefault();
-        if (this.tGest === "pinch") { if (e.touches.length < 2) { this.tGest = null; this.pinch = 0; } return; }
+        if (this.tGest === "pinch") {
+          if (e.touches.length < 2) {
+            const pol = this._pol();
+            pol.handleGestureMouseButton(2, false);
+            if (this.pinchMid) pol.handleGestureTouchLeaveAtRasterCoordinates(this.pinchMid);
+            this.tGest = null; this.pinch = 0; this.pinchMid = null;
+          }
+          return;
+        }
         const t = [...e.changedTouches].find(x => x.identifier === this.tId);
         if (!t) return;
         const p = this._pos(t.clientX, t.clientY), pol = this._pol();
@@ -1841,7 +1897,8 @@ WEB_HTML = r"""<!DOCTYPE html>
   // --- 3D Viewer ---
   const viewer3D = {
     NS: null, running: false, starting: false, sceneEstablished: false,
-    showSeats: true, scale: 1, lastSceneData: null, customRoom: false,
+    showSeats: true, editMode: false, selectedFid: "", gizmoMode: "TRANSLATE",
+    scale: 1, lastSceneData: null, customRoom: false,
     localFurnis: [], furniSeq: 0, inhabited: {}, labelNodes: {},
     canvas: null, gl: null, net: null, pTimer: null, fTimer: null,
     session: null, policy: null, cursorDel: null, gesture: null, ro: null,
@@ -1860,7 +1917,9 @@ WEB_HTML = r"""<!DOCTYPE html>
       const show = this.running ? "inline-flex" : "none";
       $("focus-btn").style.display = show;
       $("seats-btn").style.display = show;
+      $("edit-btn").style.display = show;
       $("stop3d-btn").style.display = show;
+      if (!this.running) $("edit-bar").classList.remove("open");
       if (!connected) $("idle-sub").textContent = "Откройте ☰ → «⚙ Вход», чтобы войти в комнату.";
       else $("idle-sub").textContent = `Комната ${roomId} готова. Нажмите «Запустить 3D».`;
     },
@@ -1912,6 +1971,7 @@ WEB_HTML = r"""<!DOCTYPE html>
             } else if (participants[controlledUid]) {
               participants[controlledUid].seat_furni_id = fid;
               participants[controlledUid].seat_number = num;
+              this.upsertAvatar(participants[controlledUid], false);
               renderPeople();
             }
           },
@@ -1926,7 +1986,11 @@ WEB_HTML = r"""<!DOCTYPE html>
           firstFrameRendered: () => {},
           videoIconWasClicked: () => {},
           modifiedFurniture: () => {},
-          updatedFurniture: () => {},
+          updatedFurniture: (fid, selected) => {
+            if (!this.editMode) return;
+            this.selectedFid = selected ? String(fid || "") : "";
+            this._updateEditBar();
+          },
         });
         this.policy.setChatDelegate(chatDel); chatDel.delete();
 
@@ -2032,6 +2096,82 @@ WEB_HTML = r"""<!DOCTYPE html>
       try { this.policy?.focusOnAvatar(String(uid || controlledUid || myUid), true); } catch {}
     },
 
+    toggleEditMode() {
+      if (!this.running || !this.policy || !this.NS) return;
+      this.editMode = !this.editMode;
+      $("edit-btn").classList.toggle("active", this.editMode);
+      $("edit-bar").classList.toggle("open", this.editMode);
+      try {
+        this.policy.setEditBehaviorMode(
+          this.editMode ? this.NS.BehaviorMode.EDIT : this.NS.BehaviorMode.PREVIEW
+        );
+        if (this.editMode) {
+          this.setGizmo(this.gizmoMode);
+        } else {
+          this.selectedFid = "";
+          this.policy.setGizmoMode?.(this.NS.GizmoMode.DISABLED);
+        }
+      } catch (e) {
+        appendChat({ ts: "--:--", kind: "error", text: "Редактор: " + e.message });
+      }
+      this._updateEditBar();
+    },
+
+    setGizmo(modeName) {
+      this.gizmoMode = modeName;
+      document.querySelectorAll("#edit-bar [data-gizmo]").forEach(b => {
+        b.classList.toggle("active", b.dataset.gizmo === modeName);
+      });
+      if (!this.policy || !this.NS || !this.editMode) return;
+      try {
+        const gm = this.NS.GizmoMode?.[modeName];
+        if (gm !== undefined) this.policy.setGizmoMode?.(gm);
+      } catch {}
+    },
+
+    _updateEditBar() {
+      let fid = this.selectedFid;
+      if (!fid && this.editMode && this.policy?.getSelectedFurnitureItemId) {
+        try { fid = String(this.policy.getSelectedFurnitureItemId() || ""); } catch {}
+      }
+      this.selectedFid = fid;
+      const has = !!fid && fid !== "0";
+      $("edit-fid").textContent = has ? `Мебель #${fid}` : "Тап по мебели";
+      $("edit-focus-btn").disabled = !has;
+      $("edit-reset-btn").disabled = !has;
+      $("edit-del-btn").disabled = !has;
+    },
+
+    focusSelectedFurniture() {
+      if (!this.selectedFid || !this.policy) return;
+      try { this.policy.focusOnFurniture(this.selectedFid); } catch {}
+    },
+
+    resetSelectedFurniture() {
+      if (!this.selectedFid || !this.policy) return;
+      try {
+        const p = this.policy.getParentFurnitureAttachmentNode(this.selectedFid);
+        this.policy.modifyFurnitureItem(
+          "UNDO/REDO", this.selectedFid, p.fid || "", p.fan || "",
+          p.fid || "", p.fan || "", [0, 0, 0, 1], [0, 0, 0, 0], 1
+        );
+      } catch {}
+    },
+
+    deleteSelectedFurniture() {
+      if (!this.selectedFid || !this.policy || !this.NS) return;
+      const fid = this.selectedFid;
+      try {
+        const cb = this.NS.AsyncResultParticipantOnSeatList.implement({
+          onSuccess: () => {}, onFailure: () => {}
+        }).deleteLater();
+        this.policy.removeFurnitureItem(fid, cb);
+        this.localFurnis = this.localFurnis.filter(x => x !== fid);
+        this.selectedFid = "";
+        this._updateEditBar();
+      } catch {}
+    },
+
     addLocalFurniture(prod) {
       if (!this.policy || !this.NS) return;
       const fid = "loc-f-" + (++this.furniSeq);
@@ -2092,6 +2232,9 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     stop() {
       this.starting = false; this.running = false; this.sceneEstablished = false;
+      this.editMode = false; this.selectedFid = "";
+      $("edit-btn").classList.remove("active");
+      $("edit-bar").classList.remove("open");
       this.inhabited = {}; this.localFurnis = []; this.customRoom = false;
       try { this.ro?.disconnect(); } catch {}
       try { this.fTimer?.stop(); this.fTimer?.delete(); } catch {}
@@ -2117,6 +2260,13 @@ WEB_HTML = r"""<!DOCTYPE html>
     $("seats-btn").classList.toggle("active", viewer3D.showSeats);
     try { viewer3D.policy?.setSeatSelectorsEnabled(viewer3D.showSeats); } catch {}
   });
+  $("edit-btn").addEventListener("click", () => viewer3D.toggleEditMode());
+  document.querySelectorAll("#edit-bar [data-gizmo]").forEach(btn => {
+    btn.addEventListener("click", () => viewer3D.setGizmo(btn.dataset.gizmo));
+  });
+  $("edit-focus-btn").addEventListener("click", () => viewer3D.focusSelectedFurniture());
+  $("edit-reset-btn").addEventListener("click", () => viewer3D.resetSelectedFurniture());
+  $("edit-del-btn").addEventListener("click", () => viewer3D.deleteSelectedFurniture());
 
   // --- Чат, комната, логин ---
   function sendChat() {
@@ -2352,6 +2502,7 @@ def run_server(port: int = DEFAULT_PORT):
                     gender=str(data.get("gender", "auto")),
                     target_uid=str(data.get("uid", "")),
                     replace=bool(data.get("replace", False)),
+                    look_url=str(data.get("look_url", "")),
                 )
                 self._send_json(res)
 
