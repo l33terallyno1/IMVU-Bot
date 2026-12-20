@@ -12,6 +12,7 @@ import threading
 import uuid
 import webbrowser
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -326,6 +327,7 @@ class ImvuClient:
         self.target_chat_id: str | None = None
         self.target_imq_queue: str | None = None
         self.user_cache: dict[str, dict] = {}
+        self._prod_meta_cache: dict[str, dict] = {}
         self._run_task: asyncio.Future | None = None
 
     def _schedule(self, coro):
@@ -376,6 +378,12 @@ class ImvuClient:
             self.state.add_chat("error", "Вы не в комнате.")
             return
         self._schedule(self._send_chat_async(text))
+
+    def send_trigger(self, trig: str):
+        trig = (trig or "").strip()
+        if not trig or not self.is_connected or not self.target_imq_queue:
+            return
+        self._schedule(self._send_system_msg(f"*imvu:trigger {trig}"))
 
     def change_seat_async(self, seat_furni_id: str, seat_number: int):
         threading.Thread(
@@ -633,7 +641,7 @@ class ImvuClient:
 
     def try_on_sync(self, add_pids: list[str], gender: str = "auto",
                     target_uid: str = "", replace: bool = False,
-                    look_url: str = "") -> dict:
+                    look_url: str = "", remove_pids: list[str] | None = None) -> dict:
         self.config = self.config or load_config()
         if not self.config:
             return {"ok": False, "error": "Нет авторизации."}
@@ -652,7 +660,12 @@ class ImvuClient:
             except Exception:
                 pass
 
-        params = {"add": ",".join(add_pids)} if add_pids else {}
+        params: dict[str, str] = {}
+        if add_pids:
+            params["add"] = ",".join(add_pids)
+        if remove_pids:
+            params["remove"] = ",".join(remove_pids)
+
         g = (gender or "auto").lower()
         urls = []
         if g == "female":
@@ -721,6 +734,7 @@ class ImvuClient:
                 "ok": True,
                 "pid": pid,
                 "name": pd.get("product_name") or f"#{pid}",
+                "image": pd.get("product_image") or "",
                 "kind": kind,
                 "gender": (pd.get("gender") or "").lower(),
                 "asset_url": asset_url,
@@ -728,6 +742,66 @@ class ImvuClient:
             }
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    def _fetch_product_meta_cached(self, pid: str) -> dict:
+        if pid in self._prod_meta_cache:
+            return self._prod_meta_cache[pid]
+        info = {"pid": pid, "name": f"#{pid}", "image": ""}
+        if not self.config:
+            return info
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        p_url = f"https://api.imvu.com/product/product-{pid}"
+        try:
+            r = requests.get(p_url, headers=hdrs, timeout=8)
+            if r.status_code == 200:
+                j = r.json()
+                denorm = j.get("denormalized", {})
+                pd = (denorm.get(p_url) or denorm.get(j.get("id")) or {}).get("data", {})
+                if pd:
+                    info["name"] = pd.get("product_name") or info["name"]
+                    info["image"] = pd.get("product_image") or ""
+                    self._prod_meta_cache[pid] = info
+        except Exception:
+            pass
+        return info
+
+    def fetch_avatar_info_sync(self, asset_url: str, proxy: AssetProxyCache) -> dict:
+        if not asset_url:
+            return {"ok": False, "error": "Нет asset_url."}
+        target = asset_url
+        if "type=application%2Fjson" not in target and "type=application/json" not in target:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}filter=actions%3Dtrigger%7Cstance%7Censemble&type=application%2Fjson&ver=17"
+        code, _, body = proxy.proxy_get(target, "application/json", {})
+        if code != 200 or not body:
+            return {"ok": False, "error": f"Не удалось загрузить манифест аватара (HTTP {code})."}
+        try:
+            raw_text = body.decode("utf-8", errors="replace")
+            data = json.loads(raw_text)
+        except Exception as e:
+            return {"ok": False, "error": f"Ошибка парсинга аватара: {e}"}
+
+        triggers: list[str] = []
+        seen_t: set[str] = set()
+        for obj in (data.get("objects") or []):
+            for act in (obj.get("actions") or {}).values():
+                if act.get("type") == "trigger":
+                    desc = (act.get("description") or "").strip()
+                    if desc and desc.lower() not in seen_t:
+                        seen_t.add(desc.lower())
+                        triggers.append(desc)
+
+        pids: list[str] = []
+        for pid in re.findall(r"products?/product-(\d+)", raw_text):
+            if pid not in pids:
+                pids.append(pid)
+
+        items = []
+        if pids:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                items = list(ex.map(self._fetch_product_meta_cached, pids))
+
+        return {"ok": True, "triggers": triggers, "items": items, "pids": pids}
 
     # --- Async IMQ ---
 
@@ -1080,12 +1154,12 @@ WEB_HTML = r"""<!DOCTYPE html>
   /* Верхняя панель поверх 3D */
   .topbar {
     position: fixed; top: max(10px, env(safe-area-inset-top)); left: 10px; right: 10px;
-    display: flex; align-items: center; gap: 8px; z-index: 20; pointer-events: none;
+    display: flex; align-items: center; gap: 6px; z-index: 20; pointer-events: none;
   }
   .topbar > * { pointer-events: auto; }
   .icon-btn {
     background: var(--panel); border: 1px solid var(--border); color: var(--text);
-    border-radius: 10px; height: 38px; padding: 0 12px; cursor: pointer;
+    border-radius: 10px; height: 38px; padding: 0 11px; cursor: pointer;
     display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
     backdrop-filter: blur(10px);
   }
@@ -1098,7 +1172,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     border-radius: 10px; height: 38px; padding: 0 12px;
     display: inline-flex; align-items: center; gap: 6px;
     font-size: 12px; color: var(--muted); backdrop-filter: blur(10px);
-    max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .pill strong { color: var(--text); font-weight: 600; }
   .spacer { flex: 1; }
@@ -1134,7 +1208,7 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   #drawer-bg.open { opacity: 1; pointer-events: auto; }
   #drawer {
-    position: fixed; top: 0; left: 0; bottom: 0; width: min(350px, 88vw);
+    position: fixed; top: 0; left: 0; bottom: 0; width: min(360px, 90vw);
     background: var(--panel-solid); border-right: 1px solid var(--border);
     z-index: 31; transform: translateX(-102%); transition: transform .22s ease;
     display: flex; flex-direction: column;
@@ -1147,12 +1221,13 @@ WEB_HTML = r"""<!DOCTYPE html>
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .drawer-tabs {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
     padding: 8px 10px; border-bottom: 1px solid var(--border);
   }
   .d-tab {
     background: transparent; border: 1px solid transparent; color: var(--muted);
-    border-radius: 8px; padding: 7px 4px; font-size: 12px; cursor: pointer;
+    border-radius: 8px; padding: 7px 4px; font-size: 11.5px; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .d-tab.active { background: var(--panel2); color: var(--text); border-color: var(--border); font-weight: 600; }
   .drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; }
@@ -1178,7 +1253,7 @@ WEB_HTML = r"""<!DOCTYPE html>
   .btn:disabled { opacity: 0.5; cursor: default; }
   .hint { color: var(--muted); font-size: 11px; line-height: 1.4; }
 
-  /* Карточки участников и нарядов */
+  /* Карточки участников, нарядов, триггеров */
   .card-list { display: flex; flex-direction: column; gap: 8px; }
   .item-card {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
@@ -1186,7 +1261,7 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   .item-card.controlled { border-color: var(--accent); }
   .thumb {
-    width: 48px; height: 48px; border-radius: 8px; object-fit: cover;
+    width: 44px; height: 44px; border-radius: 8px; object-fit: cover;
     background: var(--bg); flex-shrink: 0; display: flex; align-items: center;
     justify-content: center; color: var(--muted); font-weight: 700;
   }
@@ -1201,6 +1276,12 @@ WEB_HTML = r"""<!DOCTYPE html>
   .outfit-tile:hover { border-color: var(--accent); }
   .outfit-tile img { width: 100%; aspect-ratio: 1/1; object-fit: contain; border-radius: 7px; background: var(--bg); }
   .outfit-tile span { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .trig-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .trig-btn {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 11px; font-size: 12px; cursor: pointer;
+  }
+  .trig-btn:hover { border-color: var(--accent); background: rgba(201,60,208,0.18); }
 
   /* Панель 3D-редактора мебели */
   .edit-bar {
@@ -1212,11 +1293,10 @@ WEB_HTML = r"""<!DOCTYPE html>
     justify-content: center;
   }
   .edit-bar.open { display: flex; }
-  .edit-bar .btn.sm { min-width: 36px; height: 34px; padding: 0 9px; font-size: 14px; }
+  .edit-bar .btn.sm { min-width: 34px; height: 34px; padding: 0 8px; font-size: 14px; }
   .edit-bar .btn.sm.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .edit-fid {
-    font-size: 11px; color: var(--muted); padding: 0 6px;
-    max-width: 110px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  .edit-bar select {
+    width: auto; max-width: 155px; height: 34px; padding: 0 8px; font-size: 12px;
   }
 
   /* Нижняя всплывающая плашка мини-чата */
@@ -1266,7 +1346,8 @@ WEB_HTML = r"""<!DOCTYPE html>
   <div class="spacer"></div>
   <button id="focus-btn" class="icon-btn" style="display:none" title="Камера на управляемого">🎯</button>
   <button id="seats-btn" class="icon-btn active" style="display:none" title="Показать/скрыть места">🪑</button>
-  <button id="edit-btn" class="icon-btn" style="display:none" title="Редактор мебели">🛠</button>
+  <button id="edit-btn" class="icon-btn" style="display:none" title="Редактор мебели и поз">🛠</button>
+  <button id="fs-btn" class="icon-btn" title="Полный экран">⛶</button>
   <button id="stop3d-btn" class="icon-btn danger" style="display:none" title="Выключить 3D">⏹</button>
 </div>
 
@@ -1301,6 +1382,8 @@ WEB_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="drawer-tabs">
     <button class="d-tab active" data-pane="people">👥 Люди</button>
+    <button class="d-tab" data-pane="worn">🧥 Надето</button>
+    <button class="d-tab" data-pane="triggers">⚡ Триггеры</button>
     <button class="d-tab" data-pane="imvu">👔 IMVU</button>
     <button class="d-tab" data-pane="mine">🎒 Мои</button>
     <button class="d-tab" data-pane="room">⚙ Вход</button>
@@ -1312,8 +1395,27 @@ WEB_HTML = r"""<!DOCTYPE html>
         <input id="npc-name" type="text" placeholder="Имя нового NPC…">
         <button id="npc-add-btn" class="btn sm primary">+ NPC</button>
       </div>
-      <div class="hint">Нажмите «🎮», чтобы управлять персонажем и переодевать его через вкладки «IMVU» и «Мои».</div>
+      <div class="hint">Нажмите «🎮», чтобы управлять персонажем, смотреть его триггеры/вещи и переодевать.</div>
       <div id="people-list" class="card-list"></div>
+    </div>
+
+    <!-- ОДЕТЫЕ ПРЕДМЕТЫ -->
+    <div class="d-pane" id="pane-worn">
+      <div class="row">
+        <span id="worn-status" class="hint" style="flex:1">Предметы на управляемом персонаже</span>
+        <button id="worn-reload-btn" class="btn sm">🔄</button>
+      </div>
+      <div id="worn-list" class="card-list"></div>
+    </div>
+
+    <!-- ТРИГГЕРЫ (АНИМАЦИИ ПРЕДМЕТОВ) -->
+    <div class="d-pane" id="pane-triggers">
+      <div class="row">
+        <input id="trig-filter" type="text" placeholder="Поиск триггера…">
+        <button id="trig-reload-btn" class="btn sm">🔄</button>
+      </div>
+      <div id="trig-status" class="hint">Анимации текущего персонажа (для себя также отправляется *imvu:trigger в чат).</div>
+      <div id="trig-grid" class="trig-grid"></div>
     </div>
 
     <!-- РЕАЛЬНЫЕ НАРЯДЫ IMVU -->
@@ -1338,7 +1440,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         <select id="mine-kind">
           <option value="auto">Тип: Авто</option>
           <option value="avatar">👕 Аватар</option>
-          <option value="furniture">🪑 Мебель</option>
+          <option value="furniture">🪑 Мебель/Поза</option>
           <option value="room">🏠 Коробка</option>
         </select>
       </div>
@@ -1374,7 +1476,9 @@ WEB_HTML = r"""<!DOCTYPE html>
 
 <!-- Панель 3D-редактора -->
 <div id="edit-bar" class="edit-bar">
-  <span id="edit-fid" class="edit-fid">Тап по мебели</span>
+  <select id="edit-furni-sel" title="Выбрать мебель или позу">
+    <option value="">— Выбрать мебель/позу —</option>
+  </select>
   <button class="btn sm" data-gizmo="DISABLED" title="Без гизмо (перенос по узлам)">✋</button>
   <button class="btn sm active" data-gizmo="TRANSLATE" title="Сдвиг (XYZ)">✥</button>
   <button class="btn sm" data-gizmo="ROTATE_Y_ONLY" title="Поворот (Y)">↻</button>
@@ -1411,6 +1515,24 @@ WEB_HTML = r"""<!DOCTYPE html>
   let customLooks = {};
   let npcCounter = 0;
 
+  let currentTriggers = [];
+  let currentWornItems = [];
+  let lastInfoAssetUrl = "";
+
+  // --- Fullscreen ---
+  $("fs-btn").addEventListener("click", () => {
+    const doc = document;
+    const el = doc.documentElement;
+    if (!doc.fullscreenElement && !doc.webkitFullscreenElement) {
+      (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
+    } else {
+      (doc.exitFullscreen || doc.webkitExitFullscreen)?.call(doc);
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    $("fs-btn").classList.toggle("active", !!document.fullscreenElement);
+  });
+
   // --- Drawer & Chat Sheet ---
   function toggleDrawer(open) {
     $("drawer").classList.toggle("open", open);
@@ -1425,6 +1547,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       document.querySelectorAll(".d-tab").forEach(b => b.classList.toggle("active", b === btn));
       document.querySelectorAll(".d-pane").forEach(p => p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane));
       if (btn.dataset.pane === "imvu" && !imvuOutfits.length) loadImvuOutfits();
+      if (btn.dataset.pane === "worn" || btn.dataset.pane === "triggers") refreshAvatarDetails(false);
     });
   });
 
@@ -1484,6 +1607,11 @@ WEB_HTML = r"""<!DOCTYPE html>
     if (!chatOpen && msg.kind === "chat") $("unread-dot").classList.add("show");
   }
 
+  function getControlledAssetUrl() {
+    const uid = controlledUid || myUid;
+    return customLooks[uid] || (participants[uid] && participants[uid].asset_url) || "";
+  }
+
   function updateTargetBadge() {
     const p = participants[controlledUid];
     const name = !p ? "Вы" : (controlledUid === myUid ? "Вы" : (p.dname || p.uname));
@@ -1500,7 +1628,123 @@ WEB_HTML = r"""<!DOCTYPE html>
       if (prev && prev !== uid && participants[prev]) viewer3D.upsertAvatar(participants[prev], false);
       viewer3D.upsertAvatar(participants[uid], false);
     }
+    refreshAvatarDetails(true);
   }
+
+  // --- Триггеры и Одетые предметы ---
+  async function refreshAvatarDetails(force = false) {
+    const assetUrl = getControlledAssetUrl();
+    if (!assetUrl) {
+      $("worn-status").textContent = "Нет активного аватара.";
+      $("trig-status").textContent = "Нет активного аватара.";
+      $("worn-list").innerHTML = "";
+      $("trig-grid").innerHTML = "";
+      return;
+    }
+    if (!force && assetUrl === lastInfoAssetUrl) return;
+    lastInfoAssetUrl = assetUrl;
+    $("worn-status").textContent = "Загружаю надетые предметы…";
+    $("trig-status").textContent = "Загружаю триггеры…";
+    try {
+      const data = await apiPost("/api/avatar_info", { asset_url: assetUrl });
+      if (!data.ok) throw new Error(data.error || "Ошибка");
+      currentTriggers = data.triggers || [];
+      currentWornItems = data.items || [];
+      renderWornItems();
+      renderTriggers();
+    } catch (e) {
+      $("worn-status").textContent = "Ошибка: " + e.message;
+      $("trig-status").textContent = "Ошибка: " + e.message;
+    }
+  }
+
+  function renderWornItems() {
+    const box = $("worn-list");
+    box.innerHTML = "";
+    $("worn-status").textContent = `Надето (${currentWornItems.length}) на ${$("target-name").textContent}:`;
+    if (!currentWornItems.length) {
+      box.innerHTML = '<div class="hint">Предметы не найдены.</div>';
+      return;
+    }
+    for (const it of currentWornItems) {
+      const card = document.createElement("div");
+      card.className = "item-card";
+      if (it.image) {
+        const img = document.createElement("img");
+        img.className = "thumb";
+        img.loading = "lazy";
+        img.src = "/api/proxy?url=" + encodeURIComponent(it.image);
+        card.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "thumb";
+        ph.textContent = "👕";
+        card.appendChild(ph);
+      }
+      const info = document.createElement("div");
+      info.className = "item-info";
+      info.innerHTML = `<div class="item-title">${it.name}</div><div class="item-sub">PID: ${it.pid}</div>`;
+      card.appendChild(info);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.className = "btn sm danger";
+      rmBtn.textContent = "✕";
+      rmBtn.title = "Снять предмет";
+      rmBtn.addEventListener("click", () => removeWornPid(it.pid));
+      card.appendChild(rmBtn);
+      box.appendChild(card);
+    }
+  }
+
+  async function removeWornPid(pid) {
+    if (!viewer3D.running || !viewer3D.sceneEstablished) return;
+    const uid = controlledUid || myUid;
+    $("worn-status").textContent = `Снимаю #${pid}…`;
+    const remaining = currentWornItems.map(x => x.pid).filter(x => x !== pid);
+    try {
+      let res;
+      if (remaining.length) {
+        res = await apiPost("/api/tryon", { add: remaining, uid, replace: true });
+      }
+      if (!res || !res.ok) {
+        res = await apiPost("/api/tryon", { add: [], remove: [pid], uid, replace: false });
+      }
+      if (!res.ok) throw new Error(res.error || "Не удалось снять");
+      customLooks[uid] = res.asset_url;
+      if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+      refreshAvatarDetails(true);
+    } catch (e) {
+      $("worn-status").textContent = "Ошибка: " + e.message;
+    }
+  }
+
+  function renderTriggers() {
+    const grid = $("trig-grid");
+    const filt = ($("trig-filter").value || "").trim().toLowerCase();
+    grid.innerHTML = "";
+    const list = currentTriggers.filter(t => !filt || t.toLowerCase().includes(filt));
+    $("trig-status").textContent = `Триггеров: ${list.length} (${$("target-name").textContent})`;
+    if (!list.length) {
+      grid.innerHTML = '<div class="hint">Триггеры не найдены.</div>';
+      return;
+    }
+    for (const trig of list) {
+      const btn = document.createElement("button");
+      btn.className = "trig-btn";
+      btn.textContent = trig;
+      btn.addEventListener("click", () => {
+        const uid = controlledUid || myUid;
+        viewer3D.playTrigger(uid, trig);
+        if (uid === myUid) {
+          apiPost("/api/action", { action: "send_trigger", trigger: trig });
+        }
+      });
+      grid.appendChild(btn);
+    }
+  }
+  $("trig-filter").addEventListener("input", renderTriggers);
+  $("trig-reload-btn").addEventListener("click", () => refreshAvatarDetails(true));
+  $("worn-reload-btn").addEventListener("click", () => refreshAvatarDetails(true));
 
   function renderPeople() {
     const box = $("people-list");
@@ -1620,6 +1864,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       customLooks[uid] = assetUrl;
       if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
       $("imvu-status").textContent = `Надето: ${o.name}`;
+      refreshAvatarDetails(true);
     } catch (e) {
       $("imvu-status").textContent = "Ошибка: " + e.message;
     }
@@ -1688,6 +1933,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         customLooks[uid] = res.asset_url;
         if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
         $("mine-status").textContent = "Надето на " + $("target-name").textContent;
+        refreshAvatarDetails(true);
       }
     } catch (e) {
       $("mine-status").textContent = "Ошибка: " + e.message;
@@ -1719,6 +1965,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     viewer3D.clearLocalFurniture();
     viewer3D.restoreOriginalRoom();
     $("mine-status").textContent = "Сброшено.";
+    refreshAvatarDetails(true);
   });
 
   // --- ProxyXHR & Жесты ---
@@ -1899,7 +2146,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     NS: null, running: false, starting: false, sceneEstablished: false,
     showSeats: true, editMode: false, selectedFid: "", gizmoMode: "TRANSLATE",
     scale: 1, lastSceneData: null, customRoom: false,
-    localFurnis: [], furniSeq: 0, inhabited: {}, labelNodes: {},
+    roomFurnis: [], localFurnis: [], furniSeq: 0, inhabited: {}, labelNodes: {},
     canvas: null, gl: null, net: null, pTimer: null, fTimer: null,
     session: null, policy: null, cursorDel: null, gesture: null, ro: null,
 
@@ -1924,6 +2171,19 @@ WEB_HTML = r"""<!DOCTYPE html>
       else $("idle-sub").textContent = `Комната ${roomId} готова. Нажмите «Запустить 3D».`;
     },
 
+    rebuildFurniSelect() {
+      const sel = $("edit-furni-sel");
+      const prev = this.selectedFid;
+      sel.innerHTML = '<option value="">— Мебель / Поза —</option>';
+      for (const f of this.roomFurnis) {
+        const opt = document.createElement("option");
+        opt.value = f.fid;
+        opt.textContent = (f.isPose ? "🕺 " : "🪑 ") + f.label;
+        sel.appendChild(opt);
+      }
+      if (prev && this.roomFurnis.some(f => f.fid === prev)) sel.value = prev;
+    },
+
     async start() {
       if (this.running || this.starting || !connected) return;
       this.starting = true; this.sceneEstablished = false; this.inhabited = {};
@@ -1933,6 +2193,13 @@ WEB_HTML = r"""<!DOCTYPE html>
         const sd = await (await fetch("/api/scene3d", { cache: "no-store" })).json();
         if (!sd.ok) throw new Error(sd.error);
         this.lastSceneData = sd;
+        this.roomFurnis = (sd.scene_spec.furnitureSpecs || []).map(s => ({
+          fid: String(s.instanceId),
+          label: (s.isPoseProduct ? "Поза #" : "Мебель #") + s.instanceId,
+          isPose: !!s.isPoseProduct,
+        }));
+        this.rebuildFurniSelect();
+
         this.NS = await loadNS((t, p) => this.setProg(t, p));
         if (!this.starting) return;
 
@@ -2038,6 +2305,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         for (const p of Object.values(participants)) {
           this.upsertAvatar(p, p.uid === controlledUid);
         }
+        refreshAvatarDetails(true);
       };
       const comp = NS.LoadCompletion.implement({
         onProgress: p => this.setProg(`Загрузка 3D: ${Math.round((p || 0) * 100)}%`, 40 + (p || 0) * 60),
@@ -2117,6 +2385,16 @@ WEB_HTML = r"""<!DOCTYPE html>
       this._updateEditBar();
     },
 
+    selectFurniture(fid) {
+      this.selectedFid = String(fid || "");
+      if (this.policy && this.selectedFid) {
+        try { this.policy.selectFurnitureItem?.(this.selectedFid); } catch {}
+        try { this.policy.focusOnFurniture?.(this.selectedFid); } catch {}
+        this.setGizmo(this.gizmoMode);
+      }
+      this._updateEditBar();
+    },
+
     setGizmo(modeName) {
       this.gizmoMode = modeName;
       document.querySelectorAll("#edit-bar [data-gizmo]").forEach(b => {
@@ -2136,7 +2414,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       }
       this.selectedFid = fid;
       const has = !!fid && fid !== "0";
-      $("edit-fid").textContent = has ? `Мебель #${fid}` : "Тап по мебели";
+      $("edit-furni-sel").value = has ? fid : "";
       $("edit-focus-btn").disabled = !has;
       $("edit-reset-btn").disabled = !has;
       $("edit-del-btn").disabled = !has;
@@ -2167,7 +2445,9 @@ WEB_HTML = r"""<!DOCTYPE html>
         }).deleteLater();
         this.policy.removeFurnitureItem(fid, cb);
         this.localFurnis = this.localFurnis.filter(x => x !== fid);
+        this.roomFurnis = this.roomFurnis.filter(x => x.fid !== fid);
         this.selectedFid = "";
+        this.rebuildFurniSelect();
         this._updateEditBar();
       } catch {}
     },
@@ -2181,6 +2461,8 @@ WEB_HTML = r"""<!DOCTYPE html>
       const comp = this.NS.AsyncCompletion.implement({ onSuccess: () => {}, onFailure: () => {} }).deleteLater();
       this.policy.addFurnitureItem(prod.asset_url, fid, "", node, Number(prod.category_id || 0), null, false, false, true, true, comp);
       this.localFurnis.push(fid);
+      this.roomFurnis.unshift({ fid, label: prod.name || ("#" + prod.pid), isPose: true });
+      this.rebuildFurniSelect();
     },
 
     clearLocalFurniture() {
@@ -2191,12 +2473,15 @@ WEB_HTML = r"""<!DOCTYPE html>
           this.policy.removeFurnitureItem(fid, cb);
         } catch {}
       }
+      this.roomFurnis = this.roomFurnis.filter(x => !this.localFurnis.includes(x.fid));
       this.localFurnis = [];
+      this.rebuildFurniSelect();
     },
 
     swapRoomShell(roomAssetUrl, label) {
       if (!this.lastSceneData || !this.policy) return;
-      this.sceneEstablished = false; this.inhabited = {}; this.localFurnis = []; this.customRoom = true;
+      this.sceneEstablished = false; this.inhabited = {}; this.localFurnis = []; this.roomFurnis = []; this.customRoom = true;
+      this.rebuildFurniSelect();
       const spec = { ...this.lastSceneData.scene_spec, roomAssetUrl, furnitureSpecs: [], participantSpecs: [] };
       this._establish(spec, this.lastSceneData.avatar_lights);
     },
@@ -2204,6 +2489,12 @@ WEB_HTML = r"""<!DOCTYPE html>
     restoreOriginalRoom() {
       if (!this.customRoom || !this.lastSceneData || !this.policy) return;
       this.sceneEstablished = false; this.inhabited = {}; this.localFurnis = []; this.customRoom = false;
+      this.roomFurnis = (this.lastSceneData.scene_spec.furnitureSpecs || []).map(s => ({
+        fid: String(s.instanceId),
+        label: (s.isPoseProduct ? "Поза #" : "Мебель #") + s.instanceId,
+        isPose: !!s.isPoseProduct,
+      }));
+      this.rebuildFurniSelect();
       this._establish(this.lastSceneData.scene_spec, this.lastSceneData.avatar_lights);
     },
 
@@ -2235,7 +2526,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       this.editMode = false; this.selectedFid = "";
       $("edit-btn").classList.remove("active");
       $("edit-bar").classList.remove("open");
-      this.inhabited = {}; this.localFurnis = []; this.customRoom = false;
+      this.inhabited = {}; this.localFurnis = []; this.roomFurnis = []; this.customRoom = false;
       try { this.ro?.disconnect(); } catch {}
       try { this.fTimer?.stop(); this.fTimer?.delete(); } catch {}
       try { this.gesture?.delete(); } catch {}
@@ -2261,6 +2552,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     try { viewer3D.policy?.setSeatSelectorsEnabled(viewer3D.showSeats); } catch {}
   });
   $("edit-btn").addEventListener("click", () => viewer3D.toggleEditMode());
+  $("edit-furni-sel").addEventListener("change", () => viewer3D.selectFurniture($("edit-furni-sel").value));
   document.querySelectorAll("#edit-bar [data-gizmo]").forEach(btn => {
     btn.addEventListener("click", () => viewer3D.setGizmo(btn.dataset.gizmo));
   });
@@ -2337,6 +2629,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       if (!controlledUid && p.uid === myUid) controlledUid = myUid;
       renderPeople(); updateTargetBadge();
       viewer3D.upsertAvatar(p, false);
+      if (p.uid === controlledUid && !customLooks[p.uid]) refreshAvatarDetails(true);
     });
     es.addEventListener("part_remove", e => {
       const d = JSON.parse(e.data);
@@ -2477,6 +2770,8 @@ def run_server(port: int = DEFAULT_PORT):
                     client.leave_room()
                 elif act == "send_chat":
                     client.send_chat(str(data.get("text", "")))
+                elif act == "send_trigger":
+                    client.send_trigger(str(data.get("trigger", "")))
                 elif act == "change_seat":
                     client.change_seat_async(str(data.get("seat_furni_id", "0")), _safe_int(data.get("seat_number", 1), 1))
                 elif act == "login":
@@ -2497,14 +2792,19 @@ def run_server(port: int = DEFAULT_PORT):
 
             elif path == "/api/tryon":
                 add_pids = parse_product_ids(" ".join(str(x) for x in (data.get("add") or [])))
+                rem_pids = parse_product_ids(" ".join(str(x) for x in (data.get("remove") or [])))
                 res = client.try_on_sync(
                     add_pids,
                     gender=str(data.get("gender", "auto")),
                     target_uid=str(data.get("uid", "")),
                     replace=bool(data.get("replace", False)),
                     look_url=str(data.get("look_url", "")),
+                    remove_pids=rem_pids or None,
                 )
                 self._send_json(res)
+
+            elif path == "/api/avatar_info":
+                self._send_json(client.fetch_avatar_info_sync(str(data.get("asset_url", "")), proxy))
 
             elif path == "/api/product3d":
                 self._send_json(client.fetch_product_3d_sync(str(data.get("pid", ""))))
@@ -2530,7 +2830,7 @@ def run_server(port: int = DEFAULT_PORT):
 
     srv = ReusableServer(("0.0.0.0", port), Handler)
     local_ip = get_local_ip()
-    print(f"IMVU 3D Web запущен:")
+    print("IMVU 3D Web запущен:")
     print(f"  ПК:      http://127.0.0.1:{port}")
     print(f"  Телефон: http://{local_ip}:{port}")
     try:
