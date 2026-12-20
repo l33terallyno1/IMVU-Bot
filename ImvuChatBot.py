@@ -120,6 +120,27 @@ def parse_product_ids(text: str) -> list[str]:
     return pids
 
 
+def extract_look_pids(resp_json: dict) -> list[str]:
+    pids: list[str] = []
+    denorm = resp_json.get("denormalized") or {}
+    for k, v in denorm.items():
+        if not isinstance(v, dict):
+            continue
+        d = v.get("data") or {}
+        for key in ("products", "items", "product_ids"):
+            val = d.get(key)
+            if isinstance(val, list):
+                for el in val:
+                    s = str(el)
+                    m = re.search(r"product-(\d+)$", s) or re.match(r"^(\d+)$", s)
+                    if m and m.group(1) not in pids:
+                        pids.append(m.group(1))
+        m = re.search(r"/products?/product-(\d+)$", str(k))
+        if m and m.group(1) not in pids:
+            pids.append(m.group(1))
+    return pids
+
+
 def load_config() -> dict | None:
     if not CONFIG_PATH.exists():
         return None
@@ -559,7 +580,7 @@ class ImvuClient:
                         "pitch": _safe_float(fd.get("pitch", 0.0)),
                         "roll": _safe_float(fd.get("roll", 0.0)),
                         "scale": _safe_float(fd.get("scale", 1.0), 1.0),
-                        "lock": bool(fd.get("lock", False)),
+                        "lock": False,
                         "syncPropActions": bool(fd.get("sync_prop_actions", False)),
                         "syncSeatStances": bool(fd.get("sync_seat_stances", False)),
                         "isPoseProduct": bool(fd.get("is_pose_product", False)),
@@ -653,10 +674,12 @@ class ImvuClient:
             try:
                 r = requests.get(clean_url, headers=hdrs, timeout=12)
                 if r.status_code == 200:
-                    denorm = r.json().get("denormalized", {})
+                    j = r.json()
+                    denorm = j.get("denormalized", {})
                     for v in denorm.values():
                         if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
-                            return {"ok": True, "asset_url": v["data"]["asset_url"]}
+                            pids = extract_look_pids(j) or list(add_pids)
+                            return {"ok": True, "asset_url": v["data"]["asset_url"], "pids": pids}
             except Exception:
                 pass
 
@@ -686,10 +709,15 @@ class ImvuClient:
                 if r.status_code != 200:
                     last_err = f"HTTP {r.status_code}"
                     continue
-                denorm = r.json().get("denormalized", {})
+                j = r.json()
+                denorm = j.get("denormalized", {})
                 for v in denorm.values():
                     if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
-                        return {"ok": True, "asset_url": v["data"]["asset_url"]}
+                        return {
+                            "ok": True,
+                            "asset_url": v["data"]["asset_url"],
+                            "pids": extract_look_pids(j),
+                        }
             except Exception as e:
                 last_err = str(e)
         return {"ok": False, "error": last_err}
@@ -765,7 +793,8 @@ class ImvuClient:
             pass
         return info
 
-    def fetch_avatar_info_sync(self, asset_url: str, proxy: AssetProxyCache) -> dict:
+    def fetch_avatar_info_sync(self, asset_url: str, proxy: AssetProxyCache,
+                               uid: str = "", known_pids: list[str] | None = None) -> dict:
         if not asset_url:
             return {"ok": False, "error": "Нет asset_url."}
         target = asset_url
@@ -792,6 +821,30 @@ class ImvuClient:
                         triggers.append(desc)
 
         pids: list[str] = []
+        if known_pids:
+            for p in known_pids:
+                ps = str(p).strip()
+                if ps.isdigit() and ps not in pids:
+                    pids.append(ps)
+        elif uid and str(uid).isdigit() and self.config:
+            # Добираем полный список надетых вещей через look_model для исходного аватара
+            hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+            lm_urls = []
+            if self.target_chat_id:
+                lm_urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
+            lm_urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
+            for lu in lm_urls:
+                try:
+                    rl = requests.get(lu, headers=hdrs, timeout=8)
+                    if rl.status_code == 200:
+                        for p in extract_look_pids(rl.json()):
+                            if p not in pids:
+                                pids.append(p)
+                        if pids:
+                            break
+                except Exception:
+                    pass
+
         for pid in re.findall(r"products?/product-(\d+)", raw_text):
             if pid not in pids:
                 pids.append(pid)
@@ -1477,7 +1530,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 <!-- Панель 3D-редактора -->
 <div id="edit-bar" class="edit-bar">
   <select id="edit-furni-sel" title="Выбрать мебель или позу">
-    <option value="">— Выбрать мебель/позу —</option>
+    <option value="">— Мебель / Поза —</option>
   </select>
   <button class="btn sm" data-gizmo="DISABLED" title="Без гизмо (перенос по узлам)">✋</button>
   <button class="btn sm active" data-gizmo="TRANSLATE" title="Сдвиг (XYZ)">✥</button>
@@ -1513,11 +1566,32 @@ WEB_HTML = r"""<!DOCTYPE html>
   let imvuOutfits = [];
   let controlledUid = "";
   let customLooks = {};
+  let customPids = {};   // uid -> [pid, ...]
+  let lookMods = {};     // uid -> { add: [], remove: [], gender: "auto", basePids: null }
   let npcCounter = 0;
 
   let currentTriggers = [];
   let currentWornItems = [];
   let lastInfoAssetUrl = "";
+
+  function getMods(uid) {
+    if (!lookMods[uid]) lookMods[uid] = { add: [], remove: [], gender: "auto", basePids: null };
+    return lookMods[uid];
+  }
+
+  function makeInfoNode(title, sub) {
+    const info = document.createElement("div");
+    info.className = "item-info";
+    const t = document.createElement("div");
+    t.className = "item-title";
+    t.textContent = title;
+    const s = document.createElement("div");
+    s.className = "item-sub";
+    s.textContent = sub;
+    info.appendChild(t);
+    info.appendChild(s);
+    return info;
+  }
 
   // --- Fullscreen ---
   $("fs-btn").addEventListener("click", () => {
@@ -1631,8 +1705,31 @@ WEB_HTML = r"""<!DOCTYPE html>
     refreshAvatarDetails(true);
   }
 
+  async function applyLookMods(uid) {
+    const mod = getMods(uid);
+    let res;
+    if (mod.basePids && mod.basePids.length && mod.gender === "auto") {
+      const combined = mod.basePids.filter(p => !mod.remove.includes(p));
+      for (const p of mod.add) if (!combined.includes(p)) combined.push(p);
+      res = await apiPost("/api/tryon", {
+        add: combined, remove: [], gender: "auto", uid, replace: true
+      });
+    } else {
+      res = await apiPost("/api/tryon", {
+        add: mod.add, remove: mod.remove, gender: mod.gender, uid, replace: false
+      });
+    }
+    if (!res.ok) throw new Error(res.error || "Ошибка look_model");
+    customLooks[uid] = res.asset_url;
+    if (res.pids && res.pids.length) customPids[uid] = res.pids;
+    else delete customPids[uid];
+    if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+    refreshAvatarDetails(true);
+  }
+
   // --- Триггеры и Одетые предметы ---
   async function refreshAvatarDetails(force = false) {
+    const uid = controlledUid || myUid;
     const assetUrl = getControlledAssetUrl();
     if (!assetUrl) {
       $("worn-status").textContent = "Нет активного аватара.";
@@ -1646,7 +1743,11 @@ WEB_HTML = r"""<!DOCTYPE html>
     $("worn-status").textContent = "Загружаю надетые предметы…";
     $("trig-status").textContent = "Загружаю триггеры…";
     try {
-      const data = await apiPost("/api/avatar_info", { asset_url: assetUrl });
+      const data = await apiPost("/api/avatar_info", {
+        asset_url: assetUrl,
+        uid: customLooks[uid] ? "" : uid,
+        pids: customPids[uid] || [],
+      });
       if (!data.ok) throw new Error(data.error || "Ошибка");
       currentTriggers = data.triggers || [];
       currentWornItems = data.items || [];
@@ -1681,10 +1782,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         ph.textContent = "👕";
         card.appendChild(ph);
       }
-      const info = document.createElement("div");
-      info.className = "item-info";
-      info.innerHTML = `<div class="item-title">${it.name}</div><div class="item-sub">PID: ${it.pid}</div>`;
-      card.appendChild(info);
+      card.appendChild(makeInfoNode(it.name, "PID: " + it.pid));
 
       const rmBtn = document.createElement("button");
       rmBtn.className = "btn sm danger";
@@ -1698,21 +1796,17 @@ WEB_HTML = r"""<!DOCTYPE html>
 
   async function removeWornPid(pid) {
     if (!viewer3D.running || !viewer3D.sceneEstablished) return;
+    if (pid === "80" || pid === "191") {
+      $("worn-status").textContent = "Базовый скелет (#80/#191) снять нельзя.";
+      return;
+    }
     const uid = controlledUid || myUid;
+    const mod = getMods(uid);
+    mod.add = mod.add.filter(x => x !== pid);
+    if (!mod.remove.includes(pid)) mod.remove.push(pid);
     $("worn-status").textContent = `Снимаю #${pid}…`;
-    const remaining = currentWornItems.map(x => x.pid).filter(x => x !== pid);
     try {
-      let res;
-      if (remaining.length) {
-        res = await apiPost("/api/tryon", { add: remaining, uid, replace: true });
-      }
-      if (!res || !res.ok) {
-        res = await apiPost("/api/tryon", { add: [], remove: [pid], uid, replace: false });
-      }
-      if (!res.ok) throw new Error(res.error || "Не удалось снять");
-      customLooks[uid] = res.asset_url;
-      if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
-      refreshAvatarDetails(true);
+      await applyLookMods(uid);
     } catch (e) {
       $("worn-status").textContent = "Ошибка: " + e.message;
     }
@@ -1764,11 +1858,9 @@ WEB_HTML = r"""<!DOCTYPE html>
         ph.textContent = (p.uname || "?").slice(0, 1).toUpperCase();
         card.appendChild(ph);
       }
-      const info = document.createElement("div");
-      info.className = "item-info";
-      info.innerHTML = `<div class="item-title">${p.dname || p.uname}${p.isNpc ? " (NPC)" : ""}</div>` +
-                       `<div class="item-sub">Место: ${p.seat_number || 1}${p.uid === controlledUid ? " • Управляется" : ""}</div>`;
-      card.appendChild(info);
+      const title = (p.dname || p.uname) + (p.isNpc ? " (NPC)" : "");
+      const sub = `Место: ${p.seat_number || 1}${p.uid === controlledUid ? " • Управляется" : ""}`;
+      card.appendChild(makeInfoNode(title, sub));
 
       const ctrlBtn = document.createElement("button");
       ctrlBtn.className = "btn sm" + (p.uid === controlledUid ? " primary" : "");
@@ -1784,6 +1876,8 @@ WEB_HTML = r"""<!DOCTYPE html>
         del.addEventListener("click", () => {
           delete participants[p.uid];
           delete customLooks[p.uid];
+          delete customPids[p.uid];
+          delete lookMods[p.uid];
           viewer3D.removeAvatar(p.uid);
           if (controlledUid === p.uid) setControlled(myUid);
           else renderPeople();
@@ -1854,14 +1948,19 @@ WEB_HTML = r"""<!DOCTYPE html>
     $("imvu-status").textContent = `Надеваю «${o.name}»…`;
     try {
       let assetUrl = o.asset_url;
+      let pids = o.pids || [];
       if (!assetUrl) {
         const res = await apiPost("/api/tryon", {
-          add: o.pids || [], gender: "auto", uid, replace: true, look_url: o.look_url || ""
+          add: pids, gender: "auto", uid, replace: true, look_url: o.look_url || ""
         });
         if (!res.ok) throw new Error(res.error || "Ошибка сборки");
         assetUrl = res.asset_url;
+        if (res.pids && res.pids.length) pids = res.pids;
       }
+      lookMods[uid] = { add: [], remove: [], gender: "auto", basePids: pids.length ? [...pids] : null };
       customLooks[uid] = assetUrl;
+      if (pids.length) customPids[uid] = [...pids];
+      else delete customPids[uid];
       if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
       $("imvu-status").textContent = `Надето: ${o.name}`;
       refreshAvatarDetails(true);
@@ -1878,11 +1977,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       const card = document.createElement("div");
       card.className = "item-card";
       const icon = item.kind === "room" ? "🏠" : (item.kind === "furniture" ? "🪑" : "👕");
-      const info = document.createElement("div");
-      info.className = "item-info";
-      info.innerHTML = `<div class="item-title">${icon} ${item.name}</div>` +
-                       `<div class="item-sub">PID: ${(item.pids || []).join(", ")}</div>`;
-      card.appendChild(info);
+      card.appendChild(makeInfoNode(`${icon} ${item.name}`, `PID: ${(item.pids || []).join(", ")}`));
 
       const useBtn = document.createElement("button");
       useBtn.className = "btn sm primary";
@@ -1926,14 +2021,19 @@ WEB_HTML = r"""<!DOCTYPE html>
         $("mine-status").textContent = "Поставлено: " + prod.name;
       } else {
         const uid = controlledUid || myUid;
+        const mod = getMods(uid);
         let g = gender;
         if (g === "auto" && prod && (prod.gender === "female" || prod.gender === "male")) g = prod.gender;
-        const res = await apiPost("/api/tryon", { add: pids, gender: g, uid, replace: false });
-        if (!res.ok) throw new Error(res.error);
-        customLooks[uid] = res.asset_url;
-        if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+        if (g !== "auto") {
+          mod.gender = g;
+          mod.basePids = null;
+        }
+        for (const p of pids) {
+          mod.remove = mod.remove.filter(x => x !== p);
+          if (!mod.add.includes(p)) mod.add.push(p);
+        }
+        await applyLookMods(uid);
         $("mine-status").textContent = "Надето на " + $("target-name").textContent;
-        refreshAvatarDetails(true);
       }
     } catch (e) {
       $("mine-status").textContent = "Ошибка: " + e.message;
@@ -1961,6 +2061,8 @@ WEB_HTML = r"""<!DOCTYPE html>
   $("mine-reset-btn").addEventListener("click", () => {
     const uid = controlledUid || myUid;
     delete customLooks[uid];
+    delete customPids[uid];
+    delete lookMods[uid];
     if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
     viewer3D.clearLocalFurniture();
     viewer3D.restoreOriginalRoom();
@@ -2318,7 +2420,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       }).deleteLater();
 
       this.policy.establishScene(spec, pCfg, cCfg, comp);
-      this.policy.setSeatSelectorsEnabled(this.showSeats);
+      this.policy.setSeatSelectorsEnabled(this.editMode ? false : this.showSeats);
     },
 
     resize() {
@@ -2373,6 +2475,10 @@ WEB_HTML = r"""<!DOCTYPE html>
         this.policy.setEditBehaviorMode(
           this.editMode ? this.NS.BehaviorMode.EDIT : this.NS.BehaviorMode.PREVIEW
         );
+        // Скрываем иконки мест в режиме редактора, чтобы тап попадал по мебели и жёлтому шестиугольнику позы
+        const seatsVis = this.editMode ? false : this.showSeats;
+        this.policy.setSeatSelectorsEnabled(seatsVis);
+        $("seats-btn").classList.toggle("active", seatsVis);
         if (this.editMode) {
           this.setGizmo(this.gizmoMode);
         } else {
@@ -2526,6 +2632,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       this.editMode = false; this.selectedFid = "";
       $("edit-btn").classList.remove("active");
       $("edit-bar").classList.remove("open");
+      $("seats-btn").classList.toggle("active", this.showSeats);
       this.inhabited = {}; this.localFurnis = []; this.roomFurnis = []; this.customRoom = false;
       try { this.ro?.disconnect(); } catch {}
       try { this.fTimer?.stop(); this.fTimer?.delete(); } catch {}
@@ -2619,7 +2726,13 @@ WEB_HTML = r"""<!DOCTYPE html>
     });
     es.addEventListener("part_clear", () => {
       for (const uid of Object.keys(participants)) {
-        if (!participants[uid].isNpc) { viewer3D.removeAvatar(uid); delete participants[uid]; }
+        if (!participants[uid].isNpc) {
+          viewer3D.removeAvatar(uid);
+          delete participants[uid];
+          delete customLooks[uid];
+          delete customPids[uid];
+          delete lookMods[uid];
+        }
       }
       renderPeople();
     });
@@ -2634,6 +2747,9 @@ WEB_HTML = r"""<!DOCTYPE html>
     es.addEventListener("part_remove", e => {
       const d = JSON.parse(e.data);
       delete participants[d.uid];
+      delete customLooks[d.uid];
+      delete customPids[d.uid];
+      delete lookMods[d.uid];
       viewer3D.removeAvatar(d.uid);
       if (controlledUid === d.uid) setControlled(myUid);
       else renderPeople();
@@ -2804,7 +2920,12 @@ def run_server(port: int = DEFAULT_PORT):
                 self._send_json(res)
 
             elif path == "/api/avatar_info":
-                self._send_json(client.fetch_avatar_info_sync(str(data.get("asset_url", "")), proxy))
+                self._send_json(client.fetch_avatar_info_sync(
+                    str(data.get("asset_url", "")),
+                    proxy,
+                    uid=str(data.get("uid", "")),
+                    known_pids=data.get("pids") or None,
+                ))
 
             elif path == "/api/product3d":
                 self._send_json(client.fetch_product_3d_sync(str(data.get("pid", ""))))
