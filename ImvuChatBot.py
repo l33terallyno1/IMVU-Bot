@@ -784,6 +784,81 @@ class ImvuClient:
                 return {"ok": False, "error": str(e)}
         return {"ok": True, "outfits": outfits}
 
+    def fetch_inventory_sync(self, start_index: int = 0, limit: int = 50, next_url: str = "") -> dict:
+        self.config = self.config or load_config()
+        if not self.config:
+            return {"ok": False, "error": "Нет авторизации."}
+        uid = str(self.config.get("user_id", ""))
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+
+        if next_url and next_url.startswith(f"https://api.imvu.com/user/user-{uid}/inventory"):
+            url = next_url
+        else:
+            limit = max(1, min(int(limit or 50), 100))
+            start_index = max(0, int(start_index or 0))
+            url = f"https://api.imvu.com/user/user-{uid}/inventory?start_index={start_index}&limit={limit}"
+
+        try:
+            r = requests.get(url, headers=hdrs, timeout=15)
+            if r.status_code != 200:
+                return {"ok": False, "error": f"HTTP {r.status_code}"}
+            j = r.json()
+            denorm = j.get("denormalized") or {}
+            col = denorm.get(j.get("id") or url)
+            if not col:
+                col = next(
+                    (v for v in denorm.values() if isinstance(v, dict) and isinstance((v.get("data") or {}).get("items"), list)),
+                    None,
+                )
+            if not col:
+                return {"ok": True, "items": [], "next_url": ""}
+
+            items = []
+            for edge_url in (col.get("data") or {}).get("items") or []:
+                ref = (denorm.get(edge_url) or {}).get("relations", {}).get("ref", "")
+                pd = (denorm.get(ref) or {}).get("data") or {}
+                pid = str(pd.get("product_id") or "").strip()
+                if not pid:
+                    continue
+
+                asset_url = pd.get("asset_url") or ""
+                is_tags = pd.get("is") or []
+                if isinstance(is_tags, str):
+                    is_tags = [is_tags]
+                cat_path = pd.get("category_path") or []
+                cat_id = (
+                    _safe_int(cat_path[-1].get("id", 0), 0)
+                    if (isinstance(cat_path, list) and cat_path and isinstance(cat_path[-1], dict))
+                    else 0
+                )
+
+                kind = "avatar"
+                if any(t in ("furniture_room", "locked_room", "room") for t in is_tags) or "/asset/room/" in asset_url:
+                    kind = "room"
+                elif any("furniture" in str(t) for t in is_tags) or "/asset/furniture/" in asset_url:
+                    kind = "furniture"
+
+                name = pd.get("product_name") or f"#{pid}"
+                image = pd.get("product_image") or ""
+                self._prod_meta_cache[pid] = {"pid": pid, "name": name, "image": image}
+
+                items.append({
+                    "pid": pid,
+                    "name": name,
+                    "image": image,
+                    "kind": kind,
+                    "gender": (pd.get("gender") or "").lower(),
+                    "categories": pd.get("categories") or [],
+                    "asset_url": asset_url,
+                    "category_id": cat_id,
+                })
+
+            rels = col.get("relations")
+            next_page = rels.get("next") if isinstance(rels, dict) else ""
+            return {"ok": True, "items": items, "next_url": next_page or ""}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     def try_on_sync(self, add_pids: list[str], gender: str = "auto",
                     target_uid: str = "", replace: bool = False,
                     look_url: str = "", remove_pids: list[str] | None = None) -> dict:
@@ -1452,10 +1527,11 @@ WEB_HTML = r"""<!DOCTYPE html>
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .drawer-tabs {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+    display: flex; flex-wrap: wrap; gap: 4px;
     padding: 8px 10px; border-bottom: 1px solid var(--border);
   }
   .d-tab {
+    flex: 1 1 28%;
     background: transparent; border: 1px solid transparent; color: var(--muted);
     border-radius: 8px; padding: 7px 4px; font-size: 11.5px; cursor: pointer;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -1505,6 +1581,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     padding: 6px; cursor: pointer; text-align: center; display: flex; flex-direction: column; gap: 5px;
   }
   .outfit-tile:hover { border-color: var(--accent); }
+  .outfit-tile.worn { border-color: var(--ok); box-shadow: inset 0 0 0 1px var(--ok); }
   .outfit-tile img { width: 100%; aspect-ratio: 1/1; object-fit: contain; border-radius: 7px; background: var(--bg); }
   .outfit-tile span { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .trig-grid { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -1616,6 +1693,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     <button class="d-tab" data-pane="worn">🧥 Надето</button>
     <button class="d-tab" data-pane="triggers">⚡ Триггеры</button>
     <button class="d-tab" data-pane="imvu">👔 IMVU</button>
+    <button class="d-tab" data-pane="inv">📦 Вещи</button>
     <button class="d-tab" data-pane="mine">🎒 Мои</button>
     <button class="d-tab" data-pane="room">⚙ Вход</button>
   </div>
@@ -1656,6 +1734,25 @@ WEB_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="imvu-status" class="hint">Наряды надеваются на текущего управляемого персонажа.</div>
       <div id="imvu-grid" class="grid-outfits"></div>
+    </div>
+
+    <!-- ИНВЕНТАРЬ АККАУНТА -->
+    <div class="d-pane" id="pane-inv">
+      <div class="row">
+        <input id="inv-search" type="text" placeholder="Поиск по названию или PID…">
+        <button id="inv-reload-btn" class="btn sm" title="Обновить">🔄</button>
+      </div>
+      <select id="inv-filter">
+        <option value="all">Все категории</option>
+        <option value="avatar">👕 Одежда и аксессуары</option>
+        <option value="male">♂ Мужское</option>
+        <option value="female">♀ Женское</option>
+        <option value="furniture">🪑 Мебель и позы</option>
+        <option value="room">🏠 Комнаты</option>
+      </select>
+      <div id="inv-status" class="hint">Клик надевает/снимает вещь на управляемого персонажа.</div>
+      <div id="inv-grid" class="grid-outfits"></div>
+      <button id="inv-more-btn" class="btn sm" style="display:none;width:100%">⬇ Загрузить ещё</button>
     </div>
 
     <!-- ВАШИ НАРЯДЫ / МЕБЕЛЬ / КОРОБКИ -->
@@ -1742,6 +1839,9 @@ WEB_HTML = r"""<!DOCTYPE html>
   let participants = {};
   let localOutfits = [];
   let imvuOutfits = [];
+  let invItems = [];
+  let invNextUrl = "";
+  let invLoading = false;
   let controlledUid = "";
   let customLooks = {};   // uid -> asset_url
   let activePids = {};    // uid -> [pid, ...] (точный список надетых вещей)
@@ -1793,6 +1893,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       document.querySelectorAll(".d-tab").forEach(b => b.classList.toggle("active", b === btn));
       document.querySelectorAll(".d-pane").forEach(p => p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane));
       if (btn.dataset.pane === "imvu" && !imvuOutfits.length) loadImvuOutfits();
+      if (btn.dataset.pane === "inv" && !invItems.length) loadInventory(true);
       if (btn.dataset.pane === "worn" || btn.dataset.pane === "triggers") refreshAvatarDetails(false);
     });
   });
@@ -1956,6 +2057,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     const box = $("worn-list");
     box.innerHTML = "";
     $("worn-status").textContent = `Надето (${currentWornItems.length}) на ${$("target-name").textContent}:`;
+    if (invItems.length) renderInventory();
     if (!currentWornItems.length) {
       box.innerHTML = '<div class="hint">Предметы не найдены.</div>';
       return;
@@ -2158,6 +2260,135 @@ WEB_HTML = r"""<!DOCTYPE html>
       $("imvu-status").textContent = "Ошибка: " + e.message;
     }
   }
+
+  // --- Инвентарь IMVU ---
+  async function loadInventory(reset = false) {
+    if (invLoading) return;
+    invLoading = true;
+    if (reset) {
+      invItems = [];
+      invNextUrl = "";
+      $("inv-grid").innerHTML = "";
+    }
+    $("inv-status").textContent = "Загружаю инвентарь…";
+    $("inv-more-btn").disabled = true;
+    try {
+      const url = invNextUrl
+        ? "/api/inventory?next=" + encodeURIComponent(invNextUrl)
+        : "/api/inventory?start=0&limit=50";
+      const data = await (await fetch(url, { cache: "no-store" })).json();
+      if (!data.ok) throw new Error(data.error || "Ошибка");
+      const seen = new Set(invItems.map(x => x.pid));
+      for (const it of (data.items || [])) {
+        if (!seen.has(it.pid)) {
+          seen.add(it.pid);
+          invItems.push(it);
+        }
+      }
+      invNextUrl = data.next_url || "";
+      renderInventory();
+    } catch (e) {
+      $("inv-status").textContent = "Ошибка: " + e.message;
+    } finally {
+      invLoading = false;
+      $("inv-more-btn").disabled = false;
+    }
+  }
+
+  function renderInventory() {
+    const grid = $("inv-grid");
+    const q = ($("inv-search").value || "").trim().toLowerCase();
+    const filt = $("inv-filter").value;
+    const uid = controlledUid || myUid;
+    const wornSet = new Set(activePids[uid] || []);
+
+    const filtered = invItems.filter(it => {
+      if (filt === "avatar" && it.kind !== "avatar") return false;
+      if (filt === "furniture" && it.kind !== "furniture") return false;
+      if (filt === "room" && it.kind !== "room") return false;
+      if (filt === "male" && it.gender !== "male") return false;
+      if (filt === "female" && it.gender !== "female") return false;
+      if (q) {
+        const hay = `${it.name} ${it.pid} ${(it.categories || []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    $("inv-status").textContent = `Показано: ${filtered.length} из ${invItems.length}${invNextUrl ? "+" : ""}`;
+    $("inv-more-btn").style.display = invNextUrl ? "block" : "none";
+    grid.innerHTML = "";
+
+    for (const it of filtered) {
+      const isWorn = it.kind === "avatar" && wornSet.has(it.pid);
+      const tile = document.createElement("div");
+      tile.className = "outfit-tile" + (isWorn ? " worn" : "");
+      if (it.image) {
+        const img = document.createElement("img");
+        img.loading = "lazy";
+        img.src = "/api/proxy?url=" + encodeURIComponent(it.image);
+        tile.appendChild(img);
+      }
+      const sp = document.createElement("span");
+      const badge = it.kind === "room" ? "🏠 " : (it.kind === "furniture" ? "🪑 " : (isWorn ? "✓ " : ""));
+      sp.textContent = badge + it.name;
+      sp.title = `${it.name} (PID: ${it.pid})`;
+      tile.appendChild(sp);
+      tile.addEventListener("click", () => toggleInventoryItem(it));
+      grid.appendChild(tile);
+    }
+  }
+
+  async function toggleInventoryItem(it) {
+    if (!viewer3D.running || !viewer3D.sceneEstablished) {
+      $("inv-status").textContent = "Сначала запустите 3D.";
+      return;
+    }
+    try {
+      if (it.kind === "furniture") {
+        if (it.asset_url) {
+          viewer3D.addLocalFurniture(it);
+        } else {
+          const prod = await apiPost("/api/product3d", { pid: it.pid });
+          if (!prod.ok) throw new Error(prod.error);
+          viewer3D.addLocalFurniture(prod);
+        }
+        $("inv-status").textContent = `Поставлено: ${it.name}`;
+        return;
+      }
+      if (it.kind === "room") {
+        let assetUrl = it.asset_url;
+        if (!assetUrl) {
+          const prod = await apiPost("/api/product3d", { pid: it.pid });
+          if (!prod.ok) throw new Error(prod.error);
+          assetUrl = prod.asset_url;
+        }
+        viewer3D.swapRoomShell(assetUrl, it.name);
+        $("inv-status").textContent = `Коробка: ${it.name}`;
+        return;
+      }
+
+      const uid = controlledUid || myUid;
+      const cur = await ensureActivePids(uid);
+      if (cur.includes(it.pid)) {
+        if (it.pid === "80" || it.pid === "191") return;
+        $("inv-status").textContent = `Снимаю «${it.name}»…`;
+        const next = cur.filter(x => x !== it.pid);
+        await applyExactPids(uid, next.length ? next : ["191"], true);
+      } else {
+        $("inv-status").textContent = `Надеваю «${it.name}»…`;
+        await applyExactPids(uid, [...cur, it.pid], true);
+      }
+      renderInventory();
+    } catch (e) {
+      $("inv-status").textContent = "Ошибка: " + e.message;
+    }
+  }
+
+  $("inv-reload-btn").addEventListener("click", () => loadInventory(true));
+  $("inv-more-btn").addEventListener("click", () => loadInventory(false));
+  $("inv-search").addEventListener("input", renderInventory);
+  $("inv-filter").addEventListener("change", renderInventory);
 
   // --- Локальные наряды / Мебель / Коробки ---
   function renderLocalOutfits() {
@@ -3070,6 +3301,12 @@ def run_server(port: int = DEFAULT_PORT):
                 self._send_json(client.fetch_scene3d_sync())
             elif path == "/api/imvu_outfits":
                 self._send_json(client.fetch_imvu_outfits_sync())
+            elif path == "/api/inventory":
+                qs = parse_qs(parsed.query)
+                start = _safe_int((qs.get("start") or ["0"])[0], 0)
+                limit = _safe_int((qs.get("limit") or ["50"])[0], 50)
+                next_u = (qs.get("next") or [""])[0]
+                self._send_json(client.fetch_inventory_sync(start_index=start, limit=limit, next_url=next_u))
             elif path.startswith("/engine/"):
                 code, mime, body = proxy.get_engine_file(path[len("/engine/"):])
                 self._send(code, mime, body, cc="public, max-age=86400" if code == 200 else "no-store")
