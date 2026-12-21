@@ -32,16 +32,12 @@ except Exception as e:
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 OUTFITS_PATH = APP_DIR / "outfits.json"
-OUTFIT_BACKUP_PATH = APP_DIR / "outfit_backup.json"
-# Базовый «голый» аватар IMVU (базовая фигура без одежды) — на него
-# переодеваемся при входе в комнату, чтобы бэкенд корректно наложил слои.
-NAKED_ASSET_URL = (
-    "https://acdn.imvu.com/v2/9e6a3a94-9d8b-4b0e-9c6a-8f3b1c2d4e5f/asset/"
-    "look_model-avatar-208528808-asset_url"
-)
 CACHE_3D_DIR = APP_DIR / "cache_3d"
 ENGINE_CACHE_DIR = CACHE_3D_DIR / "engine"
 ASSET_CACHE_DIR = CACHE_3D_DIR / "assets"
+
+# Реальный assetURL для базового Male avatar (PID: 191) из GET https://api.imvu.com/look/191
+NAKED_ASSET_URL = "https://asset-server-akm.imvu.com/asset/avatar/cb87/K5DVmFYhbWifS5p6HDJXeA%3D%3D"
 
 IMQ_ENDPOINT = "wss://wss-imq.imvu.com/streaming/imvu_pre"
 POLARIS_URL = "https://api.imvu.com/bootstrap/polaris"
@@ -128,23 +124,48 @@ def parse_product_ids(text: str) -> list[str]:
 
 
 def extract_look_pids(resp_json: dict) -> list[str]:
+    """Извлекает список PID из плоского ответа /look/<pids> и из denormalized (/avatar/, /look_model/)."""
     pids: list[str] = []
-    denorm = resp_json.get("denormalized") or {}
-    for k, v in denorm.items():
-        if not isinstance(v, dict):
-            continue
-        d = v.get("data") or {}
-        for key in ("products", "items", "product_ids"):
-            val = d.get(key)
-            if isinstance(val, list):
-                for el in val:
-                    s = str(el)
-                    m = re.search(r"product-(\d+)$", s) or re.match(r"^(\d+)$", s)
-                    if m and m.group(1) not in pids:
-                        pids.append(m.group(1))
-        m = re.search(r"/products?/product-(\d+)$", str(k))
+    if not isinstance(resp_json, dict):
+        return pids
+
+    def _add(val):
+        if isinstance(val, dict):
+            pid = val.get("product_id")
+            if pid is not None and str(pid).isdigit():
+                s = str(pid)
+                if s not in pids:
+                    pids.append(s)
+                return
+            val = val.get("id", "")
+        s = str(val).strip()
+        m = re.search(r"product-(\d+)", s) or re.match(r"^(\d+)$", s)
         if m and m.group(1) not in pids:
             pids.append(m.group(1))
+
+    # 1. Плоский ответ от GET https://api.imvu.com/look/<pids>
+    if isinstance(resp_json.get("products"), list):
+        for el in resp_json["products"]:
+            _add(el)
+
+    # 2. Denormalized-ответ от /avatar/ и /look_model/
+    denorm = resp_json.get("denormalized") or {}
+    if isinstance(denorm, dict):
+        for v in denorm.values():
+            if not isinstance(v, dict):
+                continue
+            d = v.get("data") or {}
+            if not isinstance(d, dict):
+                continue
+            for key in ("products", "items", "product_ids"):
+                if isinstance(d.get(key), list):
+                    for el in d[key]:
+                        _add(el)
+            if not pids and isinstance(d.get("look_url"), str) and "/look/" in d["look_url"]:
+                raw_part = unquote(d["look_url"].split("/look/", 1)[1].split("?")[0])
+                for p in parse_product_ids(raw_part):
+                    if p not in pids:
+                        pids.append(p)
     return pids
 
 
@@ -357,9 +378,16 @@ class ImvuClient:
         self.user_cache: dict[str, dict] = {}
         self._prod_meta_cache: dict[str, dict] = {}
         self._run_task: asyncio.Future | None = None
-        # Двухфазный вход голым аватаром (см. §2 инструкции)
-        self.outfit_restored = False
-        self._naked_asset_url: str = ""
+        self._init_outfit_task: asyncio.Task | None = None
+
+        # Состояние для Classic-протокола и двухфазного входа (191 -> текущий аутфит)
+        self.my_outfit_pids: list[str] = []
+        self.my_outfit_asset_url: str = ""
+        self.my_original_pids: list[str] = []
+        self.my_seat_number: int = 1
+        self.my_seat_furni_id: str = "0"
+        self._naked_asset_url: str = NAKED_ASSET_URL
+        self._keepalive_tick: int = 0
 
     def _schedule(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
@@ -382,6 +410,9 @@ class ImvuClient:
         if not self.config:
             self.state.add_chat("error", "Сначала авторизуйтесь в меню ☰ → ⚙ Вход.")
             return
+        self.my_seat_number = 1
+        self.my_seat_furni_id = "0"
+        self._keepalive_tick = 0
         self.is_running = True
         self.state.add_chat("system", f"Вхожу в комнату {room_id}…")
         self._run_task = self._schedule(self._run_room(room_id))
@@ -416,6 +447,22 @@ class ImvuClient:
             return
         self._schedule(self._send_system_msg(f"*imvu:trigger {trig}"))
 
+    def broadcast_outfit(self, pids: list[str]):
+        """Анонсирует смену вещей в чат комнаты для Classic-клиентов (*putOnOutfit + *use)."""
+        clean = [str(p).strip() for p in (pids or []) if str(p).strip().isdigit()]
+        if not clean:
+            return
+        self.my_outfit_pids = clean
+        if not self.is_connected or not self.target_imq_queue:
+            return
+
+        async def _send():
+            pids_str = " ".join(clean)
+            await self._send_system_msg(f"*putOnOutfit {pids_str}")
+            await self._send_system_msg(f"*use {pids_str}")
+
+        self._schedule(_send())
+
     def change_seat_async(self, seat_furni_id: str, seat_number: int):
         threading.Thread(
             target=self._change_seat_sync,
@@ -445,12 +492,73 @@ class ImvuClient:
             )
             if res.status_code in (200, 201):
                 uid = str(self.config["user_id"])
+                self.my_seat_furni_id = str(seat_furni_id)
+                self.my_seat_number = int(seat_number)
                 if uid in self.user_cache:
                     self.user_cache[uid]["seat_furni_id"] = str(seat_furni_id)
                     self.user_cache[uid]["seat_number"] = int(seat_number)
                 self.state.part_seat(uid, str(seat_furni_id), int(seat_number))
+                if self.is_connected and self.target_imq_queue:
+                    self._schedule(self._send_system_msg(
+                        f"*msg SeatAssignment 3 {uid} {int(seat_number)} {seat_furni_id}"
+                    ))
         except Exception as e:
             self.state.add_chat("error", f"Ошибка смены места: {e}")
+
+    def _fetch_avatar_record_sync(self, uid: str) -> dict:
+        """Возвращает полный список PID и asset_url пользователя через /avatar/avatar-{uid}."""
+        out = {"pids": [], "asset_url": "", "legacy_message": "", "gender": ""}
+        self.config = self.config or load_config()
+        if not self.config or not str(uid).isdigit():
+            return out
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+
+        av_url = f"https://api.imvu.com/avatar/avatar-{uid}"
+        try:
+            r = requests.get(av_url, headers=hdrs, timeout=10)
+            if r.status_code == 200:
+                j = r.json()
+                denorm = j.get("denormalized") or {}
+                node = denorm.get(av_url) or denorm.get(j.get("id") or "") or next(iter(denorm.values()), {})
+                d = (node or {}).get("data") or {}
+                out["pids"] = extract_look_pids(j)
+                out["asset_url"] = d.get("asset_url") or ""
+                out["legacy_message"] = d.get("legacy_message") or ""
+                out["gender"] = (d.get("gender") or "").lower()
+                if out["pids"]:
+                    return out
+        except Exception as e:
+            print(f"[_fetch_avatar_record_sync] {av_url} error: {e}")
+
+        lm_url = f"https://api.imvu.com/look_model/look_model-avatar-{uid}"
+        try:
+            r = requests.get(lm_url, headers=hdrs, timeout=10)
+            if r.status_code == 200:
+                j = r.json()
+                out["pids"] = extract_look_pids(j)
+                for v in (j.get("denormalized") or {}).values():
+                    if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                        out["asset_url"] = v["data"]["asset_url"]
+                        break
+        except Exception as e:
+            print(f"[_fetch_avatar_record_sync] {lm_url} error: {e}")
+        return out
+
+    def _fetch_naked_asset_url_sync(self) -> str:
+        """Получает актуальный assetURL для базового Male avatar (PID: 191)."""
+        self.config = self.config or load_config()
+        if not self.config:
+            return NAKED_ASSET_URL
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        try:
+            r = requests.get("https://api.imvu.com/look/191", headers=hdrs, timeout=10)
+            if r.status_code == 200:
+                url = r.json().get("assetURL") or ""
+                if url:
+                    return url
+        except Exception:
+            pass
+        return NAKED_ASSET_URL
 
     def _fetch_user_sync(self, uid: str) -> dict:
         base = {
@@ -609,7 +717,11 @@ class ImvuClient:
             "avatar_lights": avatar_lights,
             "polaris_url": POLARIS_URL,
             "naked_asset_url": self._naked_asset_url or NAKED_ASSET_URL,
-            "current_outfit": self.get_current_outfit_sync(),
+            "current_outfit": {
+                "pids": list(self.my_outfit_pids),
+                "original_pids": list(self.my_original_pids),
+                "asset_url": self.my_outfit_asset_url,
+            },
             "scene_spec": {
                 "roomAssetUrl": room_asset_url,
                 "furnitureSpecs": furniture_specs,
@@ -637,7 +749,7 @@ class ImvuClient:
             try:
                 r = requests.get(next_url, headers=hdrs, timeout=12)
                 if r.status_code != 200:
-                    return {"ok": False, "error": f"HTTP {r.status_code} | {next_url} | {r.text[:200]}"}
+                    return {"ok": False, "error": f"HTTP {r.status_code}"}
                 j = r.json()
                 denorm = j.get("denormalized", {})
                 col = denorm.get(j.get("id") or next_url)
@@ -681,20 +793,31 @@ class ImvuClient:
         uid = str(target_uid or self.config.get("user_id", "")).strip()
         hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
 
+        # 1. Прямая сборка точного состава через GET /look/<pids> (плоский JSON с assetURL)
         if replace and (look_url or add_pids):
-            clean_url = look_url if (look_url and "/look/" in look_url) else f"https://api.imvu.com/look/{','.join(add_pids)}"
+            clean_url = (
+                look_url if (look_url and "api.imvu.com/look/" in look_url)
+                else f"https://api.imvu.com/look/{','.join(add_pids)}"
+            )
             try:
                 r = requests.get(clean_url, headers=hdrs, timeout=12)
                 if r.status_code == 200:
                     j = r.json()
-                    denorm = j.get("denormalized", {})
-                    for v in denorm.values():
-                        if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
-                            pids = extract_look_pids(j) or list(add_pids)
-                            return {"ok": True, "asset_url": v["data"]["asset_url"], "pids": pids}
-            except Exception:
-                pass
+                    asset_url = j.get("assetURL") or ""
+                    if not asset_url:
+                        for v in (j.get("denormalized") or {}).values():
+                            if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                                asset_url = v["data"]["asset_url"]
+                                break
+                    if asset_url:
+                        pids = extract_look_pids(j) or list(add_pids)
+                        return {"ok": True, "asset_url": asset_url, "pids": pids}
+                else:
+                    print(f"[try_on /look/] HTTP {r.status_code} | {r.url} | {r.text[:200]}")
+            except Exception as e:
+                print(f"[try_on /look/] error: {e}")
 
+        # 2. Фолбэк через look_model (add/remove относительно базы)
         params: dict[str, str] = {}
         if add_pids:
             params["add"] = ",".join(add_pids)
@@ -703,14 +826,10 @@ class ImvuClient:
 
         g = (gender or "auto").lower()
         urls = []
-        if g in ("female", "male"):
-            # FTUX-моделей убрали: бэкенд сам подбирает пол по базовому аватару.
-            if self.target_chat_id and uid.isdigit():
-                urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
-            if uid.isdigit():
-                urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
-            if self.config.get("user_id"):
-                urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{self.config['user_id']}")
+        if g == "female":
+            urls.append("https://api.imvu.com/look_model/look_model-avatar-ftux_female")
+        elif g == "male":
+            urls.append("https://api.imvu.com/look_model/look_model-avatar-ftux_male")
         else:
             if self.target_chat_id and uid.isdigit():
                 urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
@@ -723,16 +842,11 @@ class ImvuClient:
             try:
                 r = requests.get(base_url, params=params, headers=hdrs, timeout=12)
                 if r.status_code != 200:
-                    last_err = f"HTTP {r.status_code} | {base_url}"
-                    try:
-                        with open(APP_DIR / "tryon_debug.log", "a", encoding="utf-8") as _lg:
-                            _lg.write(f"[tryon] {r.status_code} {base_url} params={params} :: {r.text[:300]}\n")
-                    except Exception:
-                        pass
+                    last_err = f"HTTP {r.status_code} | {r.url}"
+                    print(f"[try_on look_model] {last_err} | {r.text[:200]}")
                     continue
                 j = r.json()
-                denorm = j.get("denormalized", {})
-                for v in denorm.values():
+                for v in (j.get("denormalized") or {}).values():
                     if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
                         return {
                             "ok": True,
@@ -756,7 +870,8 @@ class ImvuClient:
         try:
             r = requests.get(p_url, headers=hdrs, timeout=12)
             if r.status_code != 200:
-                return {"ok": False, "error": f"Товар #{pid}: HTTP {r.status_code} | {p_url} | {r.text[:200]}"}
+                print(f"[product3d] HTTP {r.status_code} | {p_url} | {r.text[:160]}")
+                return {"ok": False, "status": r.status_code, "error": f"Товар #{pid}: HTTP {r.status_code}"}
             j = r.json()
             denorm = j.get("denormalized", {})
             pd = (denorm.get(p_url) or denorm.get(j.get("id")) or {}).get("data", {})
@@ -848,24 +963,12 @@ class ImvuClient:
                 if ps.isdigit() and ps not in pids:
                     pids.append(ps)
         elif uid and str(uid).isdigit() and self.config:
-            # Добираем полный список надетых вещей через look_model для исходного аватара
-            hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
-            lm_urls = []
-            if self.target_chat_id:
-                lm_urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
-            lm_urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
-            for lu in lm_urls:
-                try:
-                    rl = requests.get(lu, headers=hdrs, timeout=8)
-                    if rl.status_code == 200:
-                        for p in extract_look_pids(rl.json()):
-                            if p not in pids:
-                                pids.append(p)
-                        if pids:
-                            break
-                except Exception:
-                    pass
+            rec = self._fetch_avatar_record_sync(str(uid))
+            for p in rec.get("pids") or []:
+                if p not in pids:
+                    pids.append(p)
 
+        # Добираем PID, упомянутые в actions/effects манифеста (если вдруг их не было выше)
         for pid in re.findall(r"products?/product-(\d+)", raw_text):
             if pid not in pids:
                 pids.append(pid)
@@ -887,8 +990,10 @@ class ImvuClient:
                 pass
 
     async def _send_system_msg(self, text: str):
+        if not self.target_imq_queue or not self.config:
+            return
         chat_id = self.target_imq_queue.split("/")[-1]
-        payload = {"chatId": chat_id, "message": text, "to": 0, "userId": self.config["user_id"]}
+        payload = {"chatId": chat_id, "message": text, "to": 0, "userId": str(self.config["user_id"])}
         b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("utf-8")
         await self._send_json({
             "record": "msg_c2g_send_message",
@@ -903,6 +1008,8 @@ class ImvuClient:
         self.state.add_chat("self", text)
 
     async def _leave_async(self):
+        if self._init_outfit_task and not self._init_outfit_task.done():
+            self._init_outfit_task.cancel()
         if self.target_imq_queue:
             await self._send_json({
                 "record": "msg_c2g_unsubscribe",
@@ -920,106 +1027,6 @@ class ImvuClient:
                 pass
             self.ws = None
 
-    # ────────────────────────────────────────────────────────────────
-    # §2 — Двухфазный вход голым аватаром + автовозврат fitted-одежды
-    # ────────────────────────────────────────────────────────────────
-    def _fetch_current_avatar_pids_sync(self) -> list[str]:
-        """PID-ы, из которых сейчас собран аватар (для бэкапа фита перед
-        входом голым). Использует тот же look_model-механизм, что и
-        try_on_sync, но без add/remove — чистый снимок текущего образа.
-        """
-        self.config = self.config or load_config()
-        if not self.config:
-            return []
-        uid = str(self.config.get("user_id", ""))
-        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
-        urls = []
-        if self.target_chat_id and uid.isdigit():
-            urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
-        if uid.isdigit():
-            urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
-        for base_url in urls:
-            try:
-                r = requests.get(base_url, headers=hdrs, timeout=12)
-                if r.status_code != 200:
-                    continue
-                pids = extract_look_pids(r.json())
-                if pids:
-                    return pids
-            except Exception:
-                continue
-        return []
-
-    def _fetch_naked_asset_url_sync(self) -> str:
-        """Базовый asset_url «голо» аватара — сначала из ответа look_model,
-        затем fallback на встроенный NAKED_ASSET_URL."""
-        self.config = self.config or load_config()
-        if not self.config:
-            return NAKED_ASSET_URL
-        uid = str(self.config.get("user_id", ""))
-        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
-        urls = []
-        if self.target_chat_id and uid.isdigit():
-            urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
-        if uid.isdigit():
-            urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
-        for base_url in urls:
-            try:
-                r = requests.get(base_url, headers=hdrs, timeout=12)
-                if r.status_code != 200:
-                    continue
-                for v in r.json().get("denormalized", {}).values():
-                    if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
-                        return v["data"]["asset_url"]
-            except Exception:
-                continue
-        return NAKED_ASSET_URL
-
-    def get_current_outfit_sync(self) -> dict:
-        """Снимок текущего образа управляемого аватара (pids + asset_url)."""
-        self.config = self.config or load_config()
-        if not self.config:
-            return {"ok": False, "error": "Нет авторизации."}
-        uid = str(self.config.get("user_id", ""))
-        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
-        urls = []
-        if self.target_chat_id and uid.isdigit():
-            urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
-        if uid.isdigit():
-            urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
-        for base_url in urls:
-            try:
-                r = requests.get(base_url, headers=hdrs, timeout=12)
-                if r.status_code != 200:
-                    continue
-                pids = extract_look_pids(r.json())
-                asset_url = ""
-                for v in r.json().get("denormalized", {}).values():
-                    if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
-                        asset_url = v["data"]["asset_url"]
-                        break
-                return {"ok": True, "uid": uid, "pids": pids, "asset_url": asset_url}
-            except Exception:
-                continue
-        return {"ok": False, "error": "Не удалось снять образ."}
-
-    def restore_outfit_sync(self) -> dict:
-        """Автовозврат сохранённого fitted-образа после входа голым.
-        Читает outfit_backup.json и прогоняет его через try_on_sync."""
-        try:
-            data = json.loads(OUTFIT_BACKUP_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            return {"ok": False, "error": "Нет бэкапа outfit_backup.json."}
-        saved_pids = data.get("saved_pids") or []
-        if not saved_pids:
-            return {"ok": False, "error": "Бэкап пуст (нечего восстанавливать)."}
-        uid = str(data.get("uid") or (self.config or {}).get("user_id", ""))
-        res = self.try_on_sync(saved_pids, gender="auto", target_uid=uid, replace=True)
-        if res.get("ok"):
-            self.outfit_restored = True
-            self.state.add_chat("system", f"Фит восстановлен: {len(saved_pids)} PID.")
-        return res
-
     def _join_room_rest(self, room_id: str) -> str | None:
         hdrs = self.headers({
             "Content-Type": "application/json; charset=UTF-8",
@@ -1028,25 +1035,14 @@ class ImvuClient:
             "Referer": f"https://www.imvu.com/next/chat/room-{room_id}/",
         })
         uid = str((self.config or {}).get("user_id", ""))
-        # ── Фаза 1: снимок fitted-образа → бэкап, затем вход голым ──
-        saved_pids = self._fetch_current_avatar_pids_sync()
+
+        # Снимаем полный реальный текущий образ до входа в комнату
+        av_rec = self._fetch_avatar_record_sync(uid)
+        self.my_outfit_pids = list(av_rec.get("pids") or [])
+        self.my_original_pids = list(self.my_outfit_pids)
+        self.my_outfit_asset_url = av_rec.get("asset_url") or ""
         self._naked_asset_url = self._fetch_naked_asset_url_sync()
-        try:
-            OUTFIT_BACKUP_PATH.write_text(json.dumps({
-                "uid": uid,
-                "saved_pids": saved_pids,
-                "naked_asset_url": self._naked_asset_url,
-                "current_outfit_asset_url": (self.config.get("current_outfit_asset_url") if self.config else "") or "",
-                "ts": datetime.utcnow().isoformat(),
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-        # Переодеждаемся в голый аватар на бэкенде (replace=True)
-        if self._naked_asset_url:
-            try:
-                self.try_on_sync(["191"], gender="auto", target_uid=uid, replace=True)
-            except Exception:
-                pass
+
         try:
             r = requests.post(f"https://api.imvu.com/chat/chat-{room_id}/participants", headers=hdrs, json={}, timeout=10)
             if r.status_code not in (200, 201):
@@ -1067,12 +1063,6 @@ class ImvuClient:
             self.is_running = False
             self.state.set_state(False, "")
             return
-        # ── Автовозврат fitted-образа (один раз, после успешного входа) ──
-        if not self.outfit_restored:
-            try:
-                await asyncio.to_thread(self.restore_outfit_sync)
-            except Exception:
-                pass
 
         hdrs = {"Origin": "https://www.imvu.com", "User-Agent": self.config.get("user_agent", DEFAULT_UA)}
         while self.is_running:
@@ -1120,7 +1110,8 @@ class ImvuClient:
             "Accept": "application/json; charset=utf-8",
             "Origin": "https://www.imvu.com",
         })
-        url = f"https://api.imvu.com/chat/chat-{self.target_chat_id}/participants/user-{self.config['user_id']}"
+        uid = str(self.config["user_id"])
+        url = f"https://api.imvu.com/chat/chat-{self.target_chat_id}/participants/user-{uid}"
         while self.is_running:
             await asyncio.sleep(10)
             if self.is_connected:
@@ -1128,6 +1119,14 @@ class ImvuClient:
                     await asyncio.to_thread(requests.post, url, headers=hdrs, json={}, timeout=10)
                 except Exception:
                     pass
+                # Каждые 60 сек дублируем *use и SeatAssignment для Classic-клиентов
+                self._keepalive_tick += 1
+                if self._keepalive_tick % 6 == 0 and self.my_outfit_pids:
+                    pids_str = " ".join(self.my_outfit_pids)
+                    await self._send_system_msg(f"*use {pids_str}")
+                    await self._send_system_msg(
+                        f"*msg SeatAssignment 3 {uid} {self.my_seat_number} {self.my_seat_furni_id}"
+                    )
 
     async def _listen(self):
         try:
@@ -1153,12 +1152,44 @@ class ImvuClient:
                     "record": "msg_c2g_subscribe",
                     "queues_with_results": [{"record": "subscription", "name": qname, "op_id": self._next_op()}],
                 })
+
+            uid = str(self.config["user_id"])
+            # Фаза 1: вход базовым PID 191 + валидное место (1 0) для Classic-клиента
             await self._send_system_msg("*imvu:isPureUser")
-            await asyncio.sleep(0.2)
-            await self._send_system_msg(f"*msg SeatAssignment 0 {self.config['user_id']} 0 0")
+            await self._send_system_msg("*putOnOutfit 191")
+            await self._send_system_msg("*use 191")
+            await self._send_system_msg(
+                f"*msg SeatAssignment 3 {uid} {self.my_seat_number} {self.my_seat_furni_id}"
+            )
+
             self.state.part_clear()
-            for p in await asyncio.to_thread(self._fetch_participants_sync):
+            parts = await asyncio.to_thread(self._fetch_participants_sync)
+            for p in parts:
+                if p["uid"] == uid:
+                    if p.get("seat_number"):
+                        self.my_seat_number = int(p["seat_number"])
+                    if p.get("seat_furni_id") is not None:
+                        self.my_seat_furni_id = str(p["seat_furni_id"])
+                    if not self.my_outfit_asset_url and p.get("asset_url"):
+                        self.my_outfit_asset_url = p["asset_url"]
                 self.state.part_upsert(p)
+
+            # Фаза 2: через 2 сек автоматически надеваем текущий аутфит в Classic
+            if self._init_outfit_task and not self._init_outfit_task.done():
+                self._init_outfit_task.cancel()
+
+            async def _apply_initial_outfit():
+                await asyncio.sleep(2.0)
+                if not self.is_connected or not self.my_outfit_pids:
+                    return
+                pids_str = " ".join(self.my_outfit_pids)
+                await self._send_system_msg(f"*putOnOutfit {pids_str}")
+                await self._send_system_msg(f"*use {pids_str}")
+                await self._send_system_msg(
+                    f"*msg SeatAssignment 3 {uid} {self.my_seat_number} {self.my_seat_furni_id}"
+                )
+
+            self._init_outfit_task = asyncio.create_task(_apply_initial_outfit())
             self.state.add_chat("system", f"Вы вошли в комнату {self.target_chat_id}.")
 
         elif rec == "msg_g2c_send_message":
@@ -1634,8 +1665,8 @@ WEB_HTML = r"""<!DOCTYPE html>
       <div class="row">
         <select id="mine-gender">
           <option value="auto">База: Текущий</option>
-          <option value="male">♂ Пустой (М)</option>
-          <option value="female">♀ Пустой (Ж)</option>
+          <option value="male">♂ Чистый (191)</option>
+          <option value="female">♀ Чистый (80)</option>
         </select>
         <select id="mine-kind">
           <option value="auto">Тип: Авто</option>
@@ -1712,19 +1743,13 @@ WEB_HTML = r"""<!DOCTYPE html>
   let localOutfits = [];
   let imvuOutfits = [];
   let controlledUid = "";
-  let customLooks = {};
-  let customPids = {};   // uid -> [pid, ...]
-  let lookMods = {};     // uid -> { add: [], remove: [], gender: "auto", basePids: null }
+  let customLooks = {};   // uid -> asset_url
+  let activePids = {};    // uid -> [pid, ...] (точный список надетых вещей)
   let npcCounter = 0;
 
   let currentTriggers = [];
   let currentWornItems = [];
-  let lastInfoAssetUrl = "";
-
-  function getMods(uid) {
-    if (!lookMods[uid]) lookMods[uid] = { add: [], remove: [], gender: "auto", basePids: null };
-    return lookMods[uid];
-  }
+  let lastInfoKey = "";
 
   function makeInfoNode(title, sub) {
     const info = document.createElement("div");
@@ -1852,45 +1877,43 @@ WEB_HTML = r"""<!DOCTYPE html>
     refreshAvatarDetails(true);
   }
 
-  // Полный пересбор образа: добавляем/убираем предметы на управляемом аватаре.
-  // Используется applyCustomItem и Imvu-нарядами. Бэкенд сам подбирает пол
-  // по базовому аватару, поэтому не считаем мод-модели вручную.
-  async function applyAvatarItems(uid, pids, gender) {
-    const mod = getMods(uid);
-    const addList = (pids || []).filter(Boolean);
-    const g = (gender || "auto").toLowerCase();
-    if (g === "female" || g === "male") mod.gender = g;
-    else if (mod.gender !== "auto") mod.gender = "auto";
-    for (const p of addList) {
-      mod.remove = mod.remove.filter(x => x !== p);
-      if (!mod.add.includes(p)) mod.add.push(p);
+  // Точная сборка образа из списка PID через GET /look/<pids> (без стаканья на чужую базу)
+  async function applyExactPids(uid, pids, shouldBroadcast = true, lookUrl = "") {
+    const clean = [];
+    for (const p of (pids || [])) {
+      const s = String(p).trim();
+      if (/^\d+$/.test(s) && !clean.includes(s)) clean.push(s);
     }
-    if (mod.basePids) {
-      for (const p of mod.basePids) if (!mod.add.includes(p) && !mod.remove.includes(p)) mod.remove.push(p);
+    if (!clean.length && !lookUrl) throw new Error("Пустой список PID.");
+    const res = await apiPost("/api/tryon", {
+      add: clean, uid, replace: true, look_url: lookUrl || ""
+    });
+    if (!res.ok) throw new Error(res.error || "Не удалось собрать образ");
+    const finalPids = (res.pids && res.pids.length) ? res.pids : clean;
+    customLooks[uid] = res.asset_url;
+    activePids[uid] = [...finalPids];
+    if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+    if (shouldBroadcast && uid === myUid && finalPids.length) {
+      apiPost("/api/action", { action: "broadcast_outfit", pids: finalPids });
     }
-    await applyLookMods(uid);
+    refreshAvatarDetails(true);
   }
 
-  async function applyLookMods(uid) {
-    const mod = getMods(uid);
-    let res;
-    if (mod.basePids && mod.basePids.length && mod.gender === "auto") {
-      const combined = mod.basePids.filter(p => !mod.remove.includes(p));
-      for (const p of mod.add) if (!combined.includes(p)) combined.push(p);
-      res = await apiPost("/api/tryon", {
-        add: combined, remove: [], gender: "auto", uid, replace: true
-      });
-    } else {
-      res = await apiPost("/api/tryon", {
-        add: mod.add, remove: mod.remove, gender: mod.gender, uid, replace: false
-      });
+  // Гарантирует, что у нас загружен точный список текущих PID управляемого персонажа
+  async function ensureActivePids(uid) {
+    if (activePids[uid] && activePids[uid].length) return [...activePids[uid]];
+    const assetUrl = customLooks[uid] || (participants[uid] && participants[uid].asset_url) || "";
+    if (!assetUrl) return [];
+    const data = await apiPost("/api/avatar_info", {
+      asset_url: assetUrl,
+      uid: customLooks[uid] ? "" : uid,
+      pids: [],
+    });
+    if (data.ok && data.pids && data.pids.length) {
+      activePids[uid] = [...data.pids];
+      return [...data.pids];
     }
-    if (!res.ok) throw new Error(res.error || "Ошибка look_model");
-    customLooks[uid] = res.asset_url;
-    if (res.pids && res.pids.length) customPids[uid] = res.pids;
-    else delete customPids[uid];
-    if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
-    refreshAvatarDetails(true);
+    return [];
   }
 
   // --- Триггеры и Одетые предметы ---
@@ -1904,19 +1927,23 @@ WEB_HTML = r"""<!DOCTYPE html>
       $("trig-grid").innerHTML = "";
       return;
     }
-    if (!force && assetUrl === lastInfoAssetUrl) return;
-    lastInfoAssetUrl = assetUrl;
+    const key = `${uid}|${assetUrl}|${(activePids[uid] || []).join(",")}`;
+    if (!force && key === lastInfoKey) return;
+    lastInfoKey = key;
     $("worn-status").textContent = "Загружаю надетые предметы…";
     $("trig-status").textContent = "Загружаю триггеры…";
     try {
       const data = await apiPost("/api/avatar_info", {
         asset_url: assetUrl,
-        uid: customLooks[uid] ? "" : uid,
-        pids: customPids[uid] || [],
+        uid: (customLooks[uid] || (participants[uid] && participants[uid].isNpc)) ? "" : uid,
+        pids: activePids[uid] || [],
       });
       if (!data.ok) throw new Error(data.error || "Ошибка");
       currentTriggers = data.triggers || [];
       currentWornItems = data.items || [];
+      if (data.pids && data.pids.length && (!activePids[uid] || !activePids[uid].length)) {
+        activePids[uid] = [...data.pids];
+      }
       renderWornItems();
       renderTriggers();
     } catch (e) {
@@ -1967,12 +1994,12 @@ WEB_HTML = r"""<!DOCTYPE html>
       return;
     }
     const uid = controlledUid || myUid;
-    const mod = getMods(uid);
-    mod.add = mod.add.filter(x => x !== pid);
-    if (!mod.remove.includes(pid)) mod.remove.push(pid);
     $("worn-status").textContent = `Снимаю #${pid}…`;
     try {
-      await applyLookMods(uid);
+      const cur = await ensureActivePids(uid);
+      const next = cur.filter(x => x !== pid);
+      if (!next.length) next.push("191");
+      await applyExactPids(uid, next, true);
     } catch (e) {
       $("worn-status").textContent = "Ошибка: " + e.message;
     }
@@ -2042,8 +2069,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         del.addEventListener("click", () => {
           delete participants[p.uid];
           delete customLooks[p.uid];
-          delete customPids[p.uid];
-          delete lookMods[p.uid];
+          delete activePids[p.uid];
           viewer3D.removeAvatar(p.uid);
           if (controlledUid === p.uid) setControlled(myUid);
           else renderPeople();
@@ -2067,6 +2093,9 @@ WEB_HTML = r"""<!DOCTYPE html>
       isNpc: true,
     };
     participants[uid] = npc;
+    if (activePids[myUid] && activePids[myUid].length) {
+      activePids[uid] = [...activePids[myUid]];
+    }
     renderPeople();
     if (viewer3D.running && viewer3D.sceneEstablished && npc.asset_url) {
       viewer3D.upsertAvatar(npc, false);
@@ -2113,23 +2142,18 @@ WEB_HTML = r"""<!DOCTYPE html>
     const uid = controlledUid || myUid;
     $("imvu-status").textContent = `Надеваю «${o.name}»…`;
     try {
-      let assetUrl = o.asset_url;
-      let pids = o.pids || [];
-      if (!assetUrl) {
-        const res = await apiPost("/api/tryon", {
-          add: pids, gender: "auto", uid, replace: true, look_url: o.look_url || ""
-        });
-        if (!res.ok) throw new Error(res.error || "Ошибка сборки");
-        assetUrl = res.asset_url;
-        if (res.pids && res.pids.length) pids = res.pids;
+      if (o.asset_url && o.pids && o.pids.length) {
+        customLooks[uid] = o.asset_url;
+        activePids[uid] = [...o.pids];
+        if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+        if (uid === myUid) {
+          apiPost("/api/action", { action: "broadcast_outfit", pids: activePids[uid] });
+        }
+        refreshAvatarDetails(true);
+      } else {
+        await applyExactPids(uid, o.pids || [], true, o.look_url || "");
       }
-      lookMods[uid] = { add: [], remove: [], gender: "auto", basePids: pids.length ? [...pids] : null };
-      customLooks[uid] = assetUrl;
-      if (pids.length) customPids[uid] = [...pids];
-      else delete customPids[uid];
-      if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
       $("imvu-status").textContent = `Надето: ${o.name}`;
-      refreshAvatarDetails(true);
     } catch (e) {
       $("imvu-status").textContent = "Ошибка: " + e.message;
     }
@@ -2176,9 +2200,15 @@ WEB_HTML = r"""<!DOCTYPE html>
       let prod = null;
       if (kind !== "avatar") {
         prod = await apiPost("/api/product3d", { pid: pids[0] });
-        if (!prod.ok) throw new Error(prod.error);
-        if (targetKind === "auto") targetKind = prod.kind;
+        if (prod.ok) {
+          if (targetKind === "auto") targetKind = prod.kind;
+        } else {
+          // Если товар скрыт/AP и /product/ вернул 404 — в режиме Авто не падаем, а надеваем на аватара
+          if (targetKind === "auto") targetKind = "avatar";
+          else throw new Error(prod.error || "Товар не найден");
+        }
       }
+
       if (targetKind === "room") {
         viewer3D.swapRoomShell(prod.asset_url, prod.name);
         $("mine-status").textContent = "Коробка: " + prod.name;
@@ -2187,7 +2217,19 @@ WEB_HTML = r"""<!DOCTYPE html>
         $("mine-status").textContent = "Поставлено: " + prod.name;
       } else {
         const uid = controlledUid || myUid;
-        await applyAvatarItems(uid, pids, gender);
+        let nextPids = [];
+        if (gender === "male") {
+          nextPids = ["191", ...pids.filter(p => p !== "191")];
+        } else if (gender === "female") {
+          nextPids = ["80", ...pids.filter(p => p !== "80")];
+        } else {
+          const cur = await ensureActivePids(uid);
+          nextPids = [...cur];
+          for (const p of pids) {
+            if (!nextPids.includes(p)) nextPids.push(p);
+          }
+        }
+        await applyExactPids(uid, nextPids, true);
         $("mine-status").textContent = "Надето на " + $("target-name").textContent;
       }
     } catch (e) {
@@ -2216,8 +2258,12 @@ WEB_HTML = r"""<!DOCTYPE html>
   $("mine-reset-btn").addEventListener("click", () => {
     const uid = controlledUid || myUid;
     delete customLooks[uid];
-    delete customPids[uid];
-    delete lookMods[uid];
+    delete activePids[uid];
+    if (uid === myUid && viewer3D.lastSceneData?.current_outfit?.original_pids?.length) {
+      const orig = [...viewer3D.lastSceneData.current_outfit.original_pids];
+      activePids[myUid] = orig;
+      apiPost("/api/action", { action: "broadcast_outfit", pids: orig });
+    }
     if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
     viewer3D.clearLocalFurniture();
     viewer3D.restoreOriginalRoom();
@@ -2403,7 +2449,8 @@ WEB_HTML = r"""<!DOCTYPE html>
     NS: null, running: false, starting: false, sceneEstablished: false,
     showSeats: true, editMode: false, selectedFid: "", gizmoMode: "TRANSLATE",
     scale: 1, lastSceneData: null, customRoom: false,
-    roomFurnis: [], localFurnis: [], furniSeq: 0, inhabited: {}, labelNodes: {},
+    roomFurnis: [], localFurnis: [], furniSeq: 0,
+    inhabited: {}, inhabitedAsset: {}, labelNodes: {}, _spawnTimer: null,
     canvas: null, gl: null, net: null, pTimer: null, fTimer: null,
     session: null, policy: null, cursorDel: null, gesture: null, ro: null,
 
@@ -2443,13 +2490,18 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     async start() {
       if (this.running || this.starting || !connected) return;
-      this.starting = true; this.sceneEstablished = false; this.inhabited = {};
+      this.starting = true; this.sceneEstablished = false;
+      this.inhabited = {}; this.inhabitedAsset = {};
+      clearTimeout(this._spawnTimer); this._spawnTimer = null;
       this.updateUI();
       try {
         this.setProg("Загрузка сцены…", 5);
         const sd = await (await fetch("/api/scene3d", { cache: "no-store" })).json();
         if (!sd.ok) throw new Error(sd.error);
         this.lastSceneData = sd;
+        if (sd.current_outfit?.pids?.length && !activePids[myUid]) {
+          activePids[myUid] = [...sd.current_outfit.pids];
+        }
         this.roomFurnis = (sd.scene_spec.furnitureSpecs || []).map(s => ({
           fid: String(s.instanceId),
           label: (s.isPoseProduct ? "Поза #" : "Мебель #") + s.instanceId,
@@ -2559,11 +2611,30 @@ WEB_HTML = r"""<!DOCTYPE html>
       const joinAll = () => {
         if (this.sceneEstablished || !this.running) return;
         this.sceneEstablished = true;
+        const nakedUrl = this.lastSceneData?.naked_asset_url || "";
         for (const p of Object.values(participants)) {
-          this.upsertAvatar(p, p.uid === controlledUid);
+          if (p.uid === myUid && !customLooks[myUid] && nakedUrl) {
+            // Двухфазный спавн в 3D: сначала чистый PID 191, затем через 1.5с текущий аутфит
+            this.upsertAvatar(p, p.uid === controlledUid, nakedUrl);
+            clearTimeout(this._spawnTimer);
+            this._spawnTimer = setTimeout(() => {
+              this._spawnTimer = null;
+              if (!this.running || !this.sceneEstablished || customLooks[myUid]) return;
+              const me = participants[myUid];
+              if (me) {
+                const realUrl = this.lastSceneData?.current_outfit?.asset_url || me.asset_url;
+                if (realUrl) me.asset_url = realUrl;
+                this.upsertAvatar(me, false);
+              }
+              refreshAvatarDetails(true);
+            }, 1500);
+          } else {
+            this.upsertAvatar(p, p.uid === controlledUid);
+          }
         }
         refreshAvatarDetails(true);
       };
+
       const comp = NS.LoadCompletion.implement({
         onProgress: p => this.setProg(`Загрузка 3D: ${Math.round((p || 0) * 100)}%`, 40 + (p || 0) * 60),
         onRoomReady: joinAll,
@@ -2587,22 +2658,19 @@ WEB_HTML = r"""<!DOCTYPE html>
       try { this.session.setCanvasSize(w, h, this.scale, w, h, 0, 0, 1, 1); } catch {}
     },
 
-    upsertAvatar(p, moveCam = false) {
+    upsertAvatar(p, moveCam = false, overrideAssetUrl = "") {
       if (!this.running || !this.policy || !this.NS || !this.sceneEstablished || !p) return;
       const cid = String(p.uid);
-      const assetUrl = customLooks[cid] || p.asset_url;
+      const assetUrl = overrideAssetUrl || customLooks[cid] || p.asset_url;
       if (!assetUrl) return;
       const role = cid === controlledUid ? this.NS.OptionAvatarRole.PRIMARY : this.NS.OptionAvatarRole.OTHER;
       const seat = { furnitureInstanceId: String(p.seat_furni_id ?? "0"), seatNumber: Number(p.seat_number ?? 1) };
       const key = `${assetUrl}|${seat.furnitureInstanceId}|${seat.seatNumber}|${role === this.NS.OptionAvatarRole.PRIMARY}`;
       if (this.inhabited[cid] === key) return;
-      // Отдельно отслеживаем assetUrl, чтобы при смене скина корректно
-      // освобождать предыдущую инстанс-фигуру (фикс inhabitedAsset).
-      const prevAsset = this.inhabitedAsset ? this.inhabitedAsset[cid] : undefined;
+      const prevAsset = this.inhabitedAsset[cid];
       this.inhabited[cid] = key;
-      this.inhabitedAsset = this.inhabitedAsset || {};
       if (prevAsset && prevAsset !== assetUrl) {
-        try { this.policy?.vacateAvatar(String(cid)); } catch {}
+        try { this.policy.vacateAvatar(cid); } catch {}
       }
       this.inhabitedAsset[cid] = assetUrl;
       const comp = this.NS.AsyncCompletion.implement({ onSuccess: () => {}, onFailure: () => {} }).deleteLater();
@@ -2611,6 +2679,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     removeAvatar(uid) {
       delete this.inhabited[uid];
+      delete this.inhabitedAsset[uid];
       try { this.policy?.vacateAvatar(String(uid)); } catch {}
       if (this.labelNodes[uid]) { this.labelNodes[uid].remove(); delete this.labelNodes[uid]; }
     },
@@ -2638,7 +2707,6 @@ WEB_HTML = r"""<!DOCTYPE html>
         this.policy.setEditBehaviorMode(
           this.editMode ? this.NS.BehaviorMode.EDIT : this.NS.BehaviorMode.PREVIEW
         );
-        // Скрываем иконки мест в режиме редактора, чтобы тап попадал по мебели и жёлтому шестиугольнику позы
         const seatsVis = this.editMode ? false : this.showSeats;
         this.policy.setSeatSelectorsEnabled(seatsVis);
         $("seats-btn").classList.toggle("active", seatsVis);
@@ -2749,7 +2817,9 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     swapRoomShell(roomAssetUrl, label) {
       if (!this.lastSceneData || !this.policy) return;
-      this.sceneEstablished = false; this.inhabited = {}; this.localFurnis = []; this.roomFurnis = []; this.customRoom = true;
+      clearTimeout(this._spawnTimer); this._spawnTimer = null;
+      this.sceneEstablished = false; this.inhabited = {}; this.inhabitedAsset = {};
+      this.localFurnis = []; this.roomFurnis = []; this.customRoom = true;
       this.rebuildFurniSelect();
       const spec = { ...this.lastSceneData.scene_spec, roomAssetUrl, furnitureSpecs: [], participantSpecs: [] };
       this._establish(spec, this.lastSceneData.avatar_lights);
@@ -2757,7 +2827,9 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     restoreOriginalRoom() {
       if (!this.customRoom || !this.lastSceneData || !this.policy) return;
-      this.sceneEstablished = false; this.inhabited = {}; this.localFurnis = []; this.customRoom = false;
+      clearTimeout(this._spawnTimer); this._spawnTimer = null;
+      this.sceneEstablished = false; this.inhabited = {}; this.inhabitedAsset = {};
+      this.localFurnis = []; this.customRoom = false;
       this.roomFurnis = (this.lastSceneData.scene_spec.furnitureSpecs || []).map(s => ({
         fid: String(s.instanceId),
         label: (s.isPoseProduct ? "Поза #" : "Мебель #") + s.instanceId,
@@ -2791,12 +2863,14 @@ WEB_HTML = r"""<!DOCTYPE html>
     },
 
     stop() {
+      clearTimeout(this._spawnTimer); this._spawnTimer = null;
       this.starting = false; this.running = false; this.sceneEstablished = false;
       this.editMode = false; this.selectedFid = "";
       $("edit-btn").classList.remove("active");
       $("edit-bar").classList.remove("open");
       $("seats-btn").classList.toggle("active", this.showSeats);
-      this.inhabited = {}; this.localFurnis = []; this.roomFurnis = []; this.customRoom = false;
+      this.inhabited = {}; this.inhabitedAsset = {};
+      this.localFurnis = []; this.roomFurnis = []; this.customRoom = false;
       try { this.ro?.disconnect(); } catch {}
       try { this.fTimer?.stop(); this.fTimer?.delete(); } catch {}
       try { this.gesture?.delete(); } catch {}
@@ -2893,8 +2967,7 @@ WEB_HTML = r"""<!DOCTYPE html>
           viewer3D.removeAvatar(uid);
           delete participants[uid];
           delete customLooks[uid];
-          delete customPids[uid];
-          delete lookMods[uid];
+          delete activePids[uid];
         }
       }
       renderPeople();
@@ -2904,15 +2977,19 @@ WEB_HTML = r"""<!DOCTYPE html>
       participants[p.uid] = p;
       if (!controlledUid && p.uid === myUid) controlledUid = myUid;
       renderPeople(); updateTargetBadge();
-      viewer3D.upsertAvatar(p, false);
-      if (p.uid === controlledUid && !customLooks[p.uid]) refreshAvatarDetails(true);
+      if (!(viewer3D._spawnTimer && p.uid === myUid)) {
+        viewer3D.upsertAvatar(p, false);
+      }
+      if (p.uid === controlledUid && !customLooks[p.uid]) {
+        delete activePids[p.uid];
+        refreshAvatarDetails(true);
+      }
     });
     es.addEventListener("part_remove", e => {
       const d = JSON.parse(e.data);
       delete participants[d.uid];
       delete customLooks[d.uid];
-      delete customPids[d.uid];
-      delete lookMods[d.uid];
+      delete activePids[d.uid];
       viewer3D.removeAvatar(d.uid);
       if (controlledUid === d.uid) setControlled(myUid);
       else renderPeople();
@@ -2922,7 +2999,9 @@ WEB_HTML = r"""<!DOCTYPE html>
       if (participants[d.uid]) {
         participants[d.uid].seat_furni_id = d.seat_furni_id;
         participants[d.uid].seat_number = d.seat_number;
-        viewer3D.upsertAvatar(participants[d.uid], false);
+        if (!(viewer3D._spawnTimer && d.uid === myUid)) {
+          viewer3D.upsertAvatar(participants[d.uid], false);
+        }
         renderPeople();
       }
     });
@@ -2991,8 +3070,6 @@ def run_server(port: int = DEFAULT_PORT):
                 self._send_json(client.fetch_scene3d_sync())
             elif path == "/api/imvu_outfits":
                 self._send_json(client.fetch_imvu_outfits_sync())
-            elif path == "/api/restore_outfit":
-                self._send_json(client.restore_outfit_sync())
             elif path.startswith("/engine/"):
                 code, mime, body = proxy.get_engine_file(path[len("/engine/"):])
                 self._send(code, mime, body, cc="public, max-age=86400" if code == 200 else "no-store")
@@ -3053,6 +3130,8 @@ def run_server(port: int = DEFAULT_PORT):
                     client.send_chat(str(data.get("text", "")))
                 elif act == "send_trigger":
                     client.send_trigger(str(data.get("trigger", "")))
+                elif act == "broadcast_outfit":
+                    client.broadcast_outfit(data.get("pids") or [])
                 elif act == "change_seat":
                     client.change_seat_async(str(data.get("seat_furni_id", "0")), _safe_int(data.get("seat_number", 1), 1))
                 elif act == "login":
