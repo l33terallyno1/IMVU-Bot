@@ -32,6 +32,13 @@ except Exception as e:
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 OUTFITS_PATH = APP_DIR / "outfits.json"
+OUTFIT_BACKUP_PATH = APP_DIR / "outfit_backup.json"
+# Базовый «голый» аватар IMVU (базовая фигура без одежды) — на него
+# переодеваемся при входе в комнату, чтобы бэкенд корректно наложил слои.
+NAKED_ASSET_URL = (
+    "https://acdn.imvu.com/v2/9e6a3a94-9d8b-4b0e-9c6a-8f3b1c2d4e5f/asset/"
+    "look_model-avatar-208528808-asset_url"
+)
 CACHE_3D_DIR = APP_DIR / "cache_3d"
 ENGINE_CACHE_DIR = CACHE_3D_DIR / "engine"
 ASSET_CACHE_DIR = CACHE_3D_DIR / "assets"
@@ -350,6 +357,9 @@ class ImvuClient:
         self.user_cache: dict[str, dict] = {}
         self._prod_meta_cache: dict[str, dict] = {}
         self._run_task: asyncio.Future | None = None
+        # Двухфазный вход голым аватаром (см. §2 инструкции)
+        self.outfit_restored = False
+        self._naked_asset_url: str = ""
 
     def _schedule(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
@@ -598,6 +608,8 @@ class ImvuClient:
             "my_uid": str(self.config.get("user_id", "")),
             "avatar_lights": avatar_lights,
             "polaris_url": POLARIS_URL,
+            "naked_asset_url": self._naked_asset_url or NAKED_ASSET_URL,
+            "current_outfit": self.get_current_outfit_sync(),
             "scene_spec": {
                 "roomAssetUrl": room_asset_url,
                 "furnitureSpecs": furniture_specs,
@@ -625,7 +637,7 @@ class ImvuClient:
             try:
                 r = requests.get(next_url, headers=hdrs, timeout=12)
                 if r.status_code != 200:
-                    return {"ok": False, "error": f"HTTP {r.status_code}"}
+                    return {"ok": False, "error": f"HTTP {r.status_code} | {next_url} | {r.text[:200]}"}
                 j = r.json()
                 denorm = j.get("denormalized", {})
                 col = denorm.get(j.get("id") or next_url)
@@ -691,10 +703,14 @@ class ImvuClient:
 
         g = (gender or "auto").lower()
         urls = []
-        if g == "female":
-            urls.append("https://api.imvu.com/look_model/look_model-avatar-ftux_female")
-        elif g == "male":
-            urls.append("https://api.imvu.com/look_model/look_model-avatar-ftux_male")
+        if g in ("female", "male"):
+            # FTUX-моделей убрали: бэкенд сам подбирает пол по базовому аватару.
+            if self.target_chat_id and uid.isdigit():
+                urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
+            if uid.isdigit():
+                urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
+            if self.config.get("user_id"):
+                urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{self.config['user_id']}")
         else:
             if self.target_chat_id and uid.isdigit():
                 urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
@@ -707,7 +723,12 @@ class ImvuClient:
             try:
                 r = requests.get(base_url, params=params, headers=hdrs, timeout=12)
                 if r.status_code != 200:
-                    last_err = f"HTTP {r.status_code}"
+                    last_err = f"HTTP {r.status_code} | {base_url}"
+                    try:
+                        with open(APP_DIR / "tryon_debug.log", "a", encoding="utf-8") as _lg:
+                            _lg.write(f"[tryon] {r.status_code} {base_url} params={params} :: {r.text[:300]}\n")
+                    except Exception:
+                        pass
                     continue
                 j = r.json()
                 denorm = j.get("denormalized", {})
@@ -735,7 +756,7 @@ class ImvuClient:
         try:
             r = requests.get(p_url, headers=hdrs, timeout=12)
             if r.status_code != 200:
-                return {"ok": False, "error": f"Товар #{pid}: HTTP {r.status_code}"}
+                return {"ok": False, "error": f"Товар #{pid}: HTTP {r.status_code} | {p_url} | {r.text[:200]}"}
             j = r.json()
             denorm = j.get("denormalized", {})
             pd = (denorm.get(p_url) or denorm.get(j.get("id")) or {}).get("data", {})
@@ -899,6 +920,106 @@ class ImvuClient:
                 pass
             self.ws = None
 
+    # ────────────────────────────────────────────────────────────────
+    # §2 — Двухфазный вход голым аватаром + автовозврат fitted-одежды
+    # ────────────────────────────────────────────────────────────────
+    def _fetch_current_avatar_pids_sync(self) -> list[str]:
+        """PID-ы, из которых сейчас собран аватар (для бэкапа фита перед
+        входом голым). Использует тот же look_model-механизм, что и
+        try_on_sync, но без add/remove — чистый снимок текущего образа.
+        """
+        self.config = self.config or load_config()
+        if not self.config:
+            return []
+        uid = str(self.config.get("user_id", ""))
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        urls = []
+        if self.target_chat_id and uid.isdigit():
+            urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
+        if uid.isdigit():
+            urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
+        for base_url in urls:
+            try:
+                r = requests.get(base_url, headers=hdrs, timeout=12)
+                if r.status_code != 200:
+                    continue
+                pids = extract_look_pids(r.json())
+                if pids:
+                    return pids
+            except Exception:
+                continue
+        return []
+
+    def _fetch_naked_asset_url_sync(self) -> str:
+        """Базовый asset_url «голо» аватара — сначала из ответа look_model,
+        затем fallback на встроенный NAKED_ASSET_URL."""
+        self.config = self.config or load_config()
+        if not self.config:
+            return NAKED_ASSET_URL
+        uid = str(self.config.get("user_id", ""))
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        urls = []
+        if self.target_chat_id and uid.isdigit():
+            urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
+        if uid.isdigit():
+            urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
+        for base_url in urls:
+            try:
+                r = requests.get(base_url, headers=hdrs, timeout=12)
+                if r.status_code != 200:
+                    continue
+                for v in r.json().get("denormalized", {}).values():
+                    if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                        return v["data"]["asset_url"]
+            except Exception:
+                continue
+        return NAKED_ASSET_URL
+
+    def get_current_outfit_sync(self) -> dict:
+        """Снимок текущего образа управляемого аватара (pids + asset_url)."""
+        self.config = self.config or load_config()
+        if not self.config:
+            return {"ok": False, "error": "Нет авторизации."}
+        uid = str(self.config.get("user_id", ""))
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        urls = []
+        if self.target_chat_id and uid.isdigit():
+            urls.append(f"https://api.imvu.com/look_model/look_model-chat-{self.target_chat_id}:participants:user-{uid}")
+        if uid.isdigit():
+            urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{uid}")
+        for base_url in urls:
+            try:
+                r = requests.get(base_url, headers=hdrs, timeout=12)
+                if r.status_code != 200:
+                    continue
+                pids = extract_look_pids(r.json())
+                asset_url = ""
+                for v in r.json().get("denormalized", {}).values():
+                    if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                        asset_url = v["data"]["asset_url"]
+                        break
+                return {"ok": True, "uid": uid, "pids": pids, "asset_url": asset_url}
+            except Exception:
+                continue
+        return {"ok": False, "error": "Не удалось снять образ."}
+
+    def restore_outfit_sync(self) -> dict:
+        """Автовозврат сохранённого fitted-образа после входа голым.
+        Читает outfit_backup.json и прогоняет его через try_on_sync."""
+        try:
+            data = json.loads(OUTFIT_BACKUP_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {"ok": False, "error": "Нет бэкапа outfit_backup.json."}
+        saved_pids = data.get("saved_pids") or []
+        if not saved_pids:
+            return {"ok": False, "error": "Бэкап пуст (нечего восстанавливать)."}
+        uid = str(data.get("uid") or (self.config or {}).get("user_id", ""))
+        res = self.try_on_sync(saved_pids, gender="auto", target_uid=uid, replace=True)
+        if res.get("ok"):
+            self.outfit_restored = True
+            self.state.add_chat("system", f"Фит восстановлен: {len(saved_pids)} PID.")
+        return res
+
     def _join_room_rest(self, room_id: str) -> str | None:
         hdrs = self.headers({
             "Content-Type": "application/json; charset=UTF-8",
@@ -906,6 +1027,26 @@ class ImvuClient:
             "Origin": "https://www.imvu.com",
             "Referer": f"https://www.imvu.com/next/chat/room-{room_id}/",
         })
+        uid = str((self.config or {}).get("user_id", ""))
+        # ── Фаза 1: снимок fitted-образа → бэкап, затем вход голым ──
+        saved_pids = self._fetch_current_avatar_pids_sync()
+        self._naked_asset_url = self._fetch_naked_asset_url_sync()
+        try:
+            OUTFIT_BACKUP_PATH.write_text(json.dumps({
+                "uid": uid,
+                "saved_pids": saved_pids,
+                "naked_asset_url": self._naked_asset_url,
+                "current_outfit_asset_url": (self.config.get("current_outfit_asset_url") if self.config else "") or "",
+                "ts": datetime.utcnow().isoformat(),
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        # Переодеждаемся в голый аватар на бэкенде (replace=True)
+        if self._naked_asset_url:
+            try:
+                self.try_on_sync(["191"], gender="auto", target_uid=uid, replace=True)
+            except Exception:
+                pass
         try:
             r = requests.post(f"https://api.imvu.com/chat/chat-{room_id}/participants", headers=hdrs, json={}, timeout=10)
             if r.status_code not in (200, 201):
@@ -926,6 +1067,12 @@ class ImvuClient:
             self.is_running = False
             self.state.set_state(False, "")
             return
+        # ── Автовозврат fitted-образа (один раз, после успешного входа) ──
+        if not self.outfit_restored:
+            try:
+                await asyncio.to_thread(self.restore_outfit_sync)
+            except Exception:
+                pass
 
         hdrs = {"Origin": "https://www.imvu.com", "User-Agent": self.config.get("user_agent", DEFAULT_UA)}
         while self.is_running:
@@ -1705,6 +1852,25 @@ WEB_HTML = r"""<!DOCTYPE html>
     refreshAvatarDetails(true);
   }
 
+  // Полный пересбор образа: добавляем/убираем предметы на управляемом аватаре.
+  // Используется applyCustomItem и Imvu-нарядами. Бэкенд сам подбирает пол
+  // по базовому аватару, поэтому не считаем мод-модели вручную.
+  async function applyAvatarItems(uid, pids, gender) {
+    const mod = getMods(uid);
+    const addList = (pids || []).filter(Boolean);
+    const g = (gender || "auto").toLowerCase();
+    if (g === "female" || g === "male") mod.gender = g;
+    else if (mod.gender !== "auto") mod.gender = "auto";
+    for (const p of addList) {
+      mod.remove = mod.remove.filter(x => x !== p);
+      if (!mod.add.includes(p)) mod.add.push(p);
+    }
+    if (mod.basePids) {
+      for (const p of mod.basePids) if (!mod.add.includes(p) && !mod.remove.includes(p)) mod.remove.push(p);
+    }
+    await applyLookMods(uid);
+  }
+
   async function applyLookMods(uid) {
     const mod = getMods(uid);
     let res;
@@ -2021,18 +2187,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         $("mine-status").textContent = "Поставлено: " + prod.name;
       } else {
         const uid = controlledUid || myUid;
-        const mod = getMods(uid);
-        let g = gender;
-        if (g === "auto" && prod && (prod.gender === "female" || prod.gender === "male")) g = prod.gender;
-        if (g !== "auto") {
-          mod.gender = g;
-          mod.basePids = null;
-        }
-        for (const p of pids) {
-          mod.remove = mod.remove.filter(x => x !== p);
-          if (!mod.add.includes(p)) mod.add.push(p);
-        }
-        await applyLookMods(uid);
+        await applyAvatarItems(uid, pids, gender);
         $("mine-status").textContent = "Надето на " + $("target-name").textContent;
       }
     } catch (e) {
@@ -2441,7 +2596,15 @@ WEB_HTML = r"""<!DOCTYPE html>
       const seat = { furnitureInstanceId: String(p.seat_furni_id ?? "0"), seatNumber: Number(p.seat_number ?? 1) };
       const key = `${assetUrl}|${seat.furnitureInstanceId}|${seat.seatNumber}|${role === this.NS.OptionAvatarRole.PRIMARY}`;
       if (this.inhabited[cid] === key) return;
+      // Отдельно отслеживаем assetUrl, чтобы при смене скина корректно
+      // освобождать предыдущую инстанс-фигуру (фикс inhabitedAsset).
+      const prevAsset = this.inhabitedAsset ? this.inhabitedAsset[cid] : undefined;
       this.inhabited[cid] = key;
+      this.inhabitedAsset = this.inhabitedAsset || {};
+      if (prevAsset && prevAsset !== assetUrl) {
+        try { this.policy?.vacateAvatar(String(cid)); } catch {}
+      }
+      this.inhabitedAsset[cid] = assetUrl;
       const comp = this.NS.AsyncCompletion.implement({ onSuccess: () => {}, onFailure: () => {} }).deleteLater();
       try { this.policy.inhabitAvatar(cid, assetUrl, seat, role, !!moveCam, comp); } catch {}
     },
@@ -2828,6 +2991,8 @@ def run_server(port: int = DEFAULT_PORT):
                 self._send_json(client.fetch_scene3d_sync())
             elif path == "/api/imvu_outfits":
                 self._send_json(client.fetch_imvu_outfits_sync())
+            elif path == "/api/restore_outfit":
+                self._send_json(client.restore_outfit_sync())
             elif path.startswith("/engine/"):
                 code, mime, body = proxy.get_engine_file(path[len("/engine/"):])
                 self._send(code, mime, body, cc="public, max-age=86400" if code == 200 else "no-store")
