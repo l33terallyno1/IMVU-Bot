@@ -9,6 +9,9 @@ import re
 import socket
 import sys
 import threading
+import time
+import secrets
+import string
 import uuid
 import webbrowser
 from collections import deque
@@ -32,6 +35,9 @@ except Exception as e:
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 OUTFITS_PATH = APP_DIR / "outfits.json"
+INVENTORY_CACHE_PATH = APP_DIR / "inventory_cache.json"
+USERS_DIR = APP_DIR / "users"
+KEYS_PATH = APP_DIR / "access_keys.json"
 CACHE_3D_DIR = APP_DIR / "cache_3d"
 ENGINE_CACHE_DIR = CACHE_3D_DIR / "engine"
 ASSET_CACHE_DIR = CACHE_3D_DIR / "assets"
@@ -169,31 +175,33 @@ def extract_look_pids(resp_json: dict) -> list[str]:
     return pids
 
 
-def load_config() -> dict | None:
-    if not CONFIG_PATH.exists():
+def load_config(path: Path = CONFIG_PATH) -> dict | None:
+    if not path.exists():
         return None
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
 
 
-def save_config(cfg: dict):
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+def save_config(cfg: dict, path: Path = CONFIG_PATH):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def load_local_outfits() -> list[dict]:
-    if not OUTFITS_PATH.exists():
+def load_local_outfits(path: Path = OUTFITS_PATH) -> list[dict]:
+    if not path.exists():
         return []
     try:
-        data = json.loads(OUTFITS_PATH.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
     except Exception:
         return []
 
 
-def save_local_outfits(items: list[dict]):
-    OUTFITS_PATH.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+def save_local_outfits(items: list[dict], path: Path = OUTFITS_PATH):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def build_api_headers(config: dict | None, extra: dict | None = None) -> dict:
@@ -256,8 +264,10 @@ def sync_login(username: str, password: str, twofa: str | None = None):
 
 
 class AppState:
-    def __init__(self):
+    def __init__(self, config_path: Path = CONFIG_PATH, outfits_path: Path = OUTFITS_PATH):
         self._lock = threading.Lock()
+        self.config_path = config_path
+        self.outfits_path = outfits_path
         self.connected = False
         self.room_id = ""
         self.last_room = ""
@@ -267,7 +277,7 @@ class AppState:
         self.participants: dict[str, dict] = {}
         self._clients: set[queue.Queue] = set()
 
-        cfg = load_config()
+        cfg = load_config(self.config_path)
         if cfg:
             self.user_id = str(cfg.get("user_id", ""))
             self.auth_status = f"Авторизован (ID: {self.user_id})"
@@ -358,13 +368,15 @@ class AppState:
                 "auth_status": self.auth_status,
                 "chat_history": list(self.chat_history),
                 "participants": dict(self.participants),
-                "local_outfits": load_local_outfits(),
+                "local_outfits": load_local_outfits(self.outfits_path),
             }
 
 
 class ImvuClient:
-    def __init__(self, state: AppState):
+    def __init__(self, state: AppState, config_path: Path = CONFIG_PATH, inv_cache_path: Path = self.inv_cache_path):
         self.state = state
+        self.config_path = config_path
+        self.inv_cache_path = inv_cache_path
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
@@ -372,7 +384,7 @@ class ImvuClient:
         self.op_id = 0
         self.is_connected = False
         self.is_running = False
-        self.config: dict | None = load_config()
+        self.config: dict | None = load_config(self.config_path)
         self.target_chat_id: str | None = None
         self.target_imq_queue: str | None = None
         self.user_cache: dict[str, dict] = {}
@@ -388,6 +400,7 @@ class ImvuClient:
         self.my_seat_furni_id: str = "0"
         self._naked_asset_url: str = NAKED_ASSET_URL
         self._keepalive_tick: int = 0
+        self._last_outfit_log: dict[str, float] = {}
 
     def _schedule(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
@@ -406,7 +419,7 @@ class ImvuClient:
             return
         if self.is_running:
             self.leave_room()
-        self.config = load_config()
+        self.config = load_config(self.config_path)
         if not self.config:
             self.state.add_chat("error", "Сначала авторизуйтесь в меню ☰ → ⚙ Вход.")
             return
@@ -508,7 +521,7 @@ class ImvuClient:
     def _fetch_avatar_record_sync(self, uid: str) -> dict:
         """Возвращает полный список PID и asset_url пользователя через /avatar/avatar-{uid}."""
         out = {"pids": [], "asset_url": "", "legacy_message": "", "gender": ""}
-        self.config = self.config or load_config()
+        self.config = self.config or load_config(self.config_path)
         if not self.config or not str(uid).isdigit():
             return out
         hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
@@ -546,7 +559,7 @@ class ImvuClient:
 
     def _fetch_naked_asset_url_sync(self) -> str:
         """Получает актуальный assetURL для базового Male avatar (PID: 191)."""
-        self.config = self.config or load_config()
+        self.config = self.config or load_config(self.config_path)
         if not self.config:
             return NAKED_ASSET_URL
         hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
@@ -736,7 +749,7 @@ class ImvuClient:
         }
 
     def fetch_imvu_outfits_sync(self) -> dict:
-        self.config = self.config or load_config()
+        self.config = self.config or load_config(self.config_path)
         if not self.config:
             return {"ok": False, "error": "Нет авторизации."}
         uid = str(self.config.get("user_id", ""))
@@ -784,85 +797,294 @@ class ImvuClient:
                 return {"ok": False, "error": str(e)}
         return {"ok": True, "outfits": outfits}
 
-    def fetch_inventory_sync(self, start_index: int = 0, limit: int = 50, next_url: str = "") -> dict:
-        self.config = self.config or load_config()
+    def _parse_room_node(self, rid: str, rd: dict, fallback_img: str = "") -> dict:
+        img = rd.get("image_url") or rd.get("rendered_image") or fallback_img or ""
+        if img.startswith("//"):
+            img = "https:" + img
+        privacy = str(rd.get("privacy") or "").lower()
+        rtype = str(rd.get("type") or "").lower()
+        is_private = (privacy != "public") if privacy else (rtype != "listed")
+        return {
+            "room_id": rid,
+            "name": rd.get("name") or f"Комната {rid}",
+            "owner": rd.get("owner_avatarname") or "",
+            "image": img,
+            "occupancy": _safe_int(rd.get("occupancy", 0), 0),
+            "capacity": _safe_int(rd.get("capacity", 10), 10),
+            "language": (rd.get("language_code") or "").upper(),
+            "rating": rd.get("content_rating") or ("AP" if rd.get("is_ap") else "GA"),
+            "is_private": is_private,
+            "privacy": privacy or ("private" if is_private else "public"),
+        }
+
+    def _extract_rooms_collection(self, j: dict, fallback_url: str = "") -> tuple[list[dict], str]:
+        denorm = j.get("denormalized") or {}
+        col = denorm.get(j.get("id") or fallback_url)
+        if not col:
+            col = next(
+                (v for v in denorm.values() if isinstance(v, dict) and isinstance((v.get("data") or {}).get("items"), list)),
+                None,
+            )
+        rooms: list[dict] = []
+        seen: set[str] = set()
+        if col:
+            for edge_url in (col.get("data") or {}).get("items") or []:
+                node = denorm.get(edge_url) or {}
+                ref = (node.get("relations") or {}).get("ref") or edge_url
+                rd = (denorm.get(ref) or {}).get("data") or {}
+                m = re.search(r"room-(\d+-\d+)", str(ref)) or re.search(r"room-(\d+-\d+)", str(edge_url))
+                if not m:
+                    continue
+                rid = m.group(1)
+                if rid in seen or not rd:
+                    continue
+                seen.add(rid)
+                rooms.append(self._parse_room_node(rid, rd))
+            rels = col.get("relations")
+            nxt = rels.get("next") if isinstance(rels, dict) else ""
+        else:
+            nxt = ""
+        if not rooms:
+            for k, v in denorm.items():
+                if not isinstance(v, dict):
+                    continue
+                m = re.search(r"/room/room-(\d+-\d+)$", str(k))
+                if m and m.group(1) not in seen and v.get("data"):
+                    seen.add(m.group(1))
+                    rooms.append(self._parse_room_node(m.group(1), v["data"]))
+        if nxt and nxt.startswith("/"):
+            nxt = "https://api.imvu.com" + nxt
+        return rooms, nxt or ""
+
+    def fetch_rooms_sync(self, tab: str = "public", query: str = "", lang: str = "", next_url: str = "") -> dict:
+        self.config = self.config or load_config(self.config_path)
         if not self.config:
             return {"ok": False, "error": "Нет авторизации."}
         uid = str(self.config.get("user_id", ""))
-        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
-
-        if next_url and next_url.startswith(f"https://api.imvu.com/user/user-{uid}/inventory"):
-            url = next_url
-        else:
-            limit = max(1, min(int(limit or 50), 100))
-            start_index = max(0, int(start_index or 0))
-            url = f"https://api.imvu.com/user/user-{uid}/inventory?start_index={start_index}&limit={limit}"
+        hdrs = self.headers({
+            "Accept": "application/json; charset=utf-8",
+            "Origin": "https://www.imvu.com",
+            "Referer": "https://www.imvu.com/",
+        })
+        base = f"https://api.imvu.com/user/user-{uid}"
+        rl_base = f"https://api.imvu.com/room_list/room_list-{uid}"
+        tab = (tab or "public").lower()
 
         try:
-            r = requests.get(url, headers=hdrs, timeout=15)
-            if r.status_code != 200:
-                return {"ok": False, "error": f"HTTP {r.status_code}"}
-            j = r.json()
-            denorm = j.get("denormalized") or {}
-            col = denorm.get(j.get("id") or url)
-            if not col:
-                col = next(
-                    (v for v in denorm.values() if isinstance(v, dict) and isinstance((v.get("data") or {}).get("items"), list)),
-                    None,
+            if tab == "my":
+                rooms_map: dict[str, dict] = {}
+                for rtype in ("inventory", "listed", "shared"):
+                    u = f"{base}/my_rooms"
+                    prm = {"type": rtype, "limit": 50}
+                    seen_u: set[str] = set()
+                    pages = 0
+                    while u and u not in seen_u and pages < 6:
+                        seen_u.add(u)
+                        pages += 1
+                        try:
+                            r = requests.get(u, params=prm, headers=hdrs, timeout=12)
+                            prm = None
+                            if r.status_code != 200:
+                                break
+                            found, nxt = self._extract_rooms_collection(r.json(), r.url)
+                            for rm in found:
+                                rooms_map[rm["room_id"]] = rm
+                            u = nxt
+                        except Exception:
+                            break
+                items = list(rooms_map.values())
+                items.sort(key=lambda x: (not x["is_private"], -x["occupancy"], x["name"].lower()))
+                return {"ok": True, "rooms": items, "next_url": ""}
+
+            allowed_next = (base + "/", rl_base + "-")
+            if next_url and next_url.startswith(allowed_next):
+                r = requests.get(next_url, headers=hdrs, timeout=12)
+                if r.status_code != 200:
+                    return {"ok": False, "error": f"HTTP {r.status_code}"}
+                rooms, nxt = self._extract_rooms_collection(r.json(), next_url)
+                return {"ok": True, "rooms": rooms, "next_url": nxt}
+
+            if tab == "recent":
+                for u in (f"{rl_base}-recent/rooms", f"{base}/recent_rooms"):
+                    r = requests.get(u, params={"limit": 25}, headers=hdrs, timeout=12)
+                    if r.status_code == 200:
+                        rooms, nxt = self._extract_rooms_collection(r.json(), r.url)
+                        if rooms:
+                            return {"ok": True, "rooms": rooms, "next_url": nxt}
+                return {"ok": True, "rooms": [], "next_url": ""}
+
+            if tab == "fav":
+                for u in (f"{rl_base}-favorite/rooms", f"{base}/favorite_rooms"):
+                    r = requests.get(u, params={"limit": 25}, headers=hdrs, timeout=12)
+                    if r.status_code == 200:
+                        rooms, nxt = self._extract_rooms_collection(r.json(), r.url)
+                        if rooms:
+                            return {"ok": True, "rooms": rooms, "next_url": nxt}
+                return {"ok": True, "rooms": [], "next_url": ""}
+
+            # Публичные комнаты и поиск
+            params: dict[str, object] = {"limit": 25}
+            q_clean = query.strip()
+            l_clean = lang.strip().lower()
+            if q_clean:
+                params["filter_text"] = q_clean
+            if l_clean:
+                params["language"] = l_clean
+
+            r = requests.get(f"{base}/filtered_rooms", params=params, headers=hdrs, timeout=12)
+            if r.status_code == 200:
+                rooms, nxt = self._extract_rooms_collection(r.json(), r.url)
+                if rooms:
+                    return {"ok": True, "rooms": rooms, "next_url": nxt}
+
+            # Фолбэк на room_list (explore / feature / recommendation), если filtered_rooms временно пуст
+            fb_rooms: list[dict] = []
+            seen_ids: set[str] = set()
+            fb_next = ""
+            for slug in ("explore", "feature", "recommendation"):
+                rf = requests.get(f"{rl_base}-{slug}/rooms", params={"limit": 25}, headers=hdrs, timeout=12)
+                if rf.status_code == 200:
+                    found, nxt = self._extract_rooms_collection(rf.json(), rf.url)
+                    for rm in found:
+                        if rm["room_id"] not in seen_ids:
+                            seen_ids.add(rm["room_id"])
+                            fb_rooms.append(rm)
+                    if not fb_next and nxt:
+                        fb_next = nxt
+                    if len(fb_rooms) >= 25:
+                        break
+
+            filtered_fb = fb_rooms
+            if l_clean:
+                by_lang = [x for x in filtered_fb if (x.get("language") or "").lower() == l_clean]
+                if by_lang:
+                    filtered_fb = by_lang
+            if q_clean:
+                ql = q_clean.lower()
+                filtered_fb = [
+                    x for x in filtered_fb
+                    if ql in (x.get("name") or "").lower()
+                    or ql in (x.get("owner") or "").lower()
+                    or ql in (x.get("room_id") or "")
+                ]
+
+            note = "IMVU ограничил поиск, показан список Explore" if fb_rooms else ""
+            return {"ok": True, "rooms": filtered_fb, "next_url": "" if (q_clean or l_clean) else fb_next, "note": note}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def fetch_inventory_sync(self, force: bool = False) -> dict:
+        self.config = self.config or load_config(self.config_path)
+        if not self.config:
+            return {"ok": False, "error": "Нет авторизации."}
+        uid = str(self.config.get("user_id", ""))
+
+        if not force and self.inv_cache_path.is_file():
+            try:
+                cached = json.loads(self.inv_cache_path.read_text(encoding="utf-8"))
+                if str(cached.get("user_id", "")) == uid and isinstance(cached.get("items"), list):
+                    for it in cached["items"]:
+                        pid = str(it.get("pid", ""))
+                        if pid:
+                            self._prod_meta_cache[pid] = {
+                                "pid": pid,
+                                "name": it.get("name") or f"#{pid}",
+                                "image": it.get("image") or "",
+                            }
+                    return {"ok": True, "items": cached["items"], "cached": True}
+            except Exception:
+                pass
+
+        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        next_url = f"https://api.imvu.com/user/user-{uid}/inventory?start_index=0&limit=50"
+        items: list[dict] = []
+        seen_pids: set[str] = set()
+        visited_urls: set[str] = set()
+        pages = 0
+
+        try:
+            while next_url and next_url not in visited_urls and pages < 200:
+                visited_urls.add(next_url)
+                pages += 1
+                r = requests.get(next_url, headers=hdrs, timeout=20)
+                if r.status_code != 200:
+                    if items:
+                        break
+                    return {"ok": False, "error": f"HTTP {r.status_code}"}
+                j = r.json()
+                denorm = j.get("denormalized") or {}
+                col = denorm.get(j.get("id") or next_url)
+                if not col:
+                    col = next(
+                        (v for v in denorm.values() if isinstance(v, dict) and isinstance((v.get("data") or {}).get("items"), list)),
+                        None,
+                    )
+                if not col:
+                    break
+
+                for edge_url in (col.get("data") or {}).get("items") or []:
+                    ref = (denorm.get(edge_url) or {}).get("relations", {}).get("ref", "")
+                    pd = (denorm.get(ref) or {}).get("data") or {}
+                    pid = str(pd.get("product_id") or "").strip()
+                    if not pid or pid in seen_pids:
+                        continue
+                    seen_pids.add(pid)
+
+                    asset_url = pd.get("asset_url") or ""
+                    is_tags = pd.get("is") or []
+                    if isinstance(is_tags, str):
+                        is_tags = [is_tags]
+                    cat_path = pd.get("category_path") or []
+                    cat_id = (
+                        _safe_int(cat_path[-1].get("id", 0), 0)
+                        if (isinstance(cat_path, list) and cat_path and isinstance(cat_path[-1], dict))
+                        else 0
+                    )
+
+                    kind = "avatar"
+                    if any(t in ("furniture_room", "locked_room", "room") for t in is_tags) or "/asset/room/" in asset_url:
+                        kind = "room"
+                    elif any("furniture" in str(t) for t in is_tags) or "/asset/furniture/" in asset_url:
+                        kind = "furniture"
+
+                    name = pd.get("product_name") or f"#{pid}"
+                    image = pd.get("product_image") or ""
+                    self._prod_meta_cache[pid] = {"pid": pid, "name": name, "image": image}
+
+                    items.append({
+                        "pid": pid,
+                        "name": name,
+                        "image": image,
+                        "kind": kind,
+                        "gender": (pd.get("gender") or "").lower(),
+                        "categories": pd.get("categories") or [],
+                        "asset_url": asset_url,
+                        "category_id": cat_id,
+                    })
+
+                rels = col.get("relations")
+                nxt = rels.get("next") if isinstance(rels, dict) else ""
+                if nxt and nxt.startswith("/"):
+                    nxt = "https://api.imvu.com" + nxt
+                next_url = nxt or ""
+
+            try:
+                tmp = self.inv_cache_path.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps({"user_id": uid, "items": items, "updated_at": datetime.now().isoformat()}, ensure_ascii=False),
+                    encoding="utf-8",
                 )
-            if not col:
-                return {"ok": True, "items": [], "next_url": ""}
-
-            items = []
-            for edge_url in (col.get("data") or {}).get("items") or []:
-                ref = (denorm.get(edge_url) or {}).get("relations", {}).get("ref", "")
-                pd = (denorm.get(ref) or {}).get("data") or {}
-                pid = str(pd.get("product_id") or "").strip()
-                if not pid:
-                    continue
-
-                asset_url = pd.get("asset_url") or ""
-                is_tags = pd.get("is") or []
-                if isinstance(is_tags, str):
-                    is_tags = [is_tags]
-                cat_path = pd.get("category_path") or []
-                cat_id = (
-                    _safe_int(cat_path[-1].get("id", 0), 0)
-                    if (isinstance(cat_path, list) and cat_path and isinstance(cat_path[-1], dict))
-                    else 0
-                )
-
-                kind = "avatar"
-                if any(t in ("furniture_room", "locked_room", "room") for t in is_tags) or "/asset/room/" in asset_url:
-                    kind = "room"
-                elif any("furniture" in str(t) for t in is_tags) or "/asset/furniture/" in asset_url:
-                    kind = "furniture"
-
-                name = pd.get("product_name") or f"#{pid}"
-                image = pd.get("product_image") or ""
-                self._prod_meta_cache[pid] = {"pid": pid, "name": name, "image": image}
-
-                items.append({
-                    "pid": pid,
-                    "name": name,
-                    "image": image,
-                    "kind": kind,
-                    "gender": (pd.get("gender") or "").lower(),
-                    "categories": pd.get("categories") or [],
-                    "asset_url": asset_url,
-                    "category_id": cat_id,
-                })
-
-            rels = col.get("relations")
-            next_page = rels.get("next") if isinstance(rels, dict) else ""
-            return {"ok": True, "items": items, "next_url": next_page or ""}
+                tmp.replace(self.inv_cache_path)
+            except Exception:
+                pass
+            return {"ok": True, "items": items, "cached": False}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     def try_on_sync(self, add_pids: list[str], gender: str = "auto",
                     target_uid: str = "", replace: bool = False,
                     look_url: str = "", remove_pids: list[str] | None = None) -> dict:
-        self.config = self.config or load_config()
+        self.config = self.config or load_config(self.config_path)
         if not self.config:
             return {"ok": False, "error": "Нет авторизации."}
         uid = str(target_uid or self.config.get("user_id", "")).strip()
@@ -933,7 +1155,7 @@ class ImvuClient:
         return {"ok": False, "error": last_err}
 
     def fetch_product_3d_sync(self, pid: str) -> dict:
-        self.config = self.config or load_config()
+        self.config = self.config or load_config(self.config_path)
         if not self.config:
             return {"ok": False, "error": "Нет авторизации."}
         pids = parse_product_ids(pid)
@@ -1012,7 +1234,7 @@ class ImvuClient:
         if "type=application%2Fjson" not in target and "type=application/json" not in target:
             sep = "&" if "?" in target else "?"
             target = f"{target}{sep}filter=actions%3Dtrigger%7Cstance%7Censemble&type=application%2Fjson&ver=17"
-        code, _, body = proxy.proxy_get(target, "application/json", {})
+        code, _, body = proxy.proxy_get(target, "application/json", {}, config=self.config)
         if code != 200 or not body:
             return {"ok": False, "error": f"Не удалось загрузить манифест аватара (HTTP {code})."}
         try:
@@ -1294,6 +1516,15 @@ class ImvuClient:
                         trig = txt[len("*imvu:trigger "):].strip()
                         if trig:
                             self.state.part_trigger(sid, trig)
+                    elif txt.startswith("*putOnOutfit "):
+                        pids_cnt = max(0, len(txt.split()) - 1)
+                        now_ts = time.monotonic()
+                        if now_ts - self._last_outfit_log.get(sid, 0.0) > 1.0:
+                            self._last_outfit_log[sid] = now_ts
+                            info = self.user_cache.get(sid) or await asyncio.to_thread(self._fetch_user_sync, sid)
+                            self.user_cache[sid] = info
+                            who = info.get("dname") or info.get("uname") or sid
+                            self.state.add_chat("update", f"🔄 Обновил образ: {who} ({pids_cnt} PID)")
                     elif not txt.startswith("*") and sid != str(self.config.get("user_id")):
                         info = self.user_cache.get(sid) or await asyncio.to_thread(self._fetch_user_sync, sid)
                         self.user_cache[sid] = info
@@ -1318,8 +1549,13 @@ class ImvuClient:
                         self.user_cache[uid] = info
                         self.state.part_upsert(info)
                         who = info.get("dname") or info.get("uname") or uid
-                        self.state.add_chat("enter" if act == "created" else "update",
-                                            f"{'➡ Вошёл' if act == 'created' else '🔄 Обновил образ'}: {who}")
+                        if act == "created":
+                            self.state.add_chat("enter", f"➡ Вошёл: {who}")
+                        else:
+                            now_ts = time.monotonic()
+                            if now_ts - self._last_outfit_log.get(uid, 0.0) > 2.0:
+                                self._last_outfit_log[uid] = now_ts
+                                self.state.add_chat("update", f"🔄 Обновил образ: {who}")
                     elif act == "deleted":
                         old = self.user_cache.pop(uid, {})
                         self.state.part_remove(uid)
@@ -1367,7 +1603,7 @@ class AssetProxyCache:
             except Exception as e:
                 return 502, "text/plain", str(e).encode("utf-8")
 
-    def proxy_get(self, target_url: str, accept_hdr: str, extra: dict) -> tuple[int, dict, bytes]:
+    def proxy_get(self, target_url: str, accept_hdr: str, extra: dict, config: dict | None = None) -> tuple[int, dict, bytes]:
         parsed = urlparse(target_url)
         host = (parsed.hostname or "").lower()
         if parsed.scheme not in ("http", "https") or not (host == "imvu.com" or host.endswith(".imvu.com")):
@@ -1391,9 +1627,8 @@ class AssetProxyCache:
             hdrs["Accept"] = accept_hdr
         hdrs.update(extra)
         if host in ("api.imvu.com", "www.imvu.com", "secure.imvu.com"):
-            cfg = load_config()
-            if cfg:
-                hdrs = build_api_headers(cfg, hdrs)
+            if config:
+                hdrs = build_api_headers(config, hdrs)
 
         try:
             r = self._session.get(target_url, headers=hdrs, timeout=30)
@@ -1591,20 +1826,31 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   .trig-btn:hover { border-color: var(--accent); background: rgba(201,60,208,0.18); }
 
-  /* Панель 3D-редактора мебели */
+  /* Панель 3D-редактора мебели и поз */
   .edit-bar {
-    position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%);
-    max-width: calc(100% - 16px); z-index: 22;
+    position: fixed; left: 50%; bottom: 40px; transform: translateX(-50%);
+    max-width: calc(100% - 12px); z-index: 22;
     background: var(--panel); border: 1px solid var(--border);
-    border-radius: 12px; padding: 6px; backdrop-filter: blur(12px);
-    display: none; align-items: center; gap: 5px; flex-wrap: wrap;
-    justify-content: center;
+    border-radius: 12px; padding: 6px 8px; backdrop-filter: blur(12px);
+    display: none; flex-direction: column; align-items: center; gap: 5px;
   }
   .edit-bar.open { display: flex; }
-  .edit-bar .btn.sm { min-width: 34px; height: 34px; padding: 0 8px; font-size: 14px; }
+  .edit-row {
+    display: flex; align-items: center; justify-content: center;
+    gap: 4px; flex-wrap: wrap; width: 100%;
+  }
+  .edit-bar .btn.sm {
+    min-width: 32px; height: 32px; padding: 0 7px; font-size: 13px;
+    touch-action: manipulation; user-select: none;
+  }
   .edit-bar .btn.sm.active { background: var(--accent); border-color: var(--accent); color: #fff; }
   .edit-bar select {
-    width: auto; max-width: 155px; height: 34px; padding: 0 8px; font-size: 12px;
+    width: auto; max-width: 155px; height: 32px; padding: 0 8px; font-size: 12px;
+  }
+  .edit-coords {
+    font-size: 11px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: nowrap;
   }
 
   /* Нижняя всплывающая плашка мини-чата */
@@ -1638,9 +1884,112 @@ WEB_HTML = r"""<!DOCTYPE html>
   .chat-ts { color: #7b8196; font-size: 10.5px; margin-right: 5px; }
   .chat-who { color: var(--accent); font-weight: 700; margin-right: 4px; }
   .chat-form { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); }
+  /* Браузер комнат */
+  .room-subtabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .r-tab {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 8px; padding: 6px 4px; font-size: 11px; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .r-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
+  .room-card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 7px; display: flex; align-items: center; gap: 9px; cursor: pointer;
+  }
+  .room-card:hover { border-color: var(--accent); }
+  .room-thumb {
+    width: 56px; height: 44px; border-radius: 7px; object-fit: cover;
+    background: var(--bg); flex-shrink: 0; display: flex; align-items: center;
+    justify-content: center; color: var(--muted); font-size: 18px;
+  }
+  details.auth-box {
+    border-top: 1px solid var(--border); padding-top: 8px; margin-top: 4px;
+  }
+  details.auth-box summary {
+    cursor: pointer; color: var(--muted); font-size: 12px; user-select: none;
+  }
+  .auth-inner { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  /* Экран входа по ключу и выбор языка */
+  #gate-overlay {
+    position: fixed; inset: 0; z-index: 100;
+    background: radial-gradient(circle at center, #1b1f2e 0%, #0b0d14 100%);
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  #gate-overlay.hidden { display: none; }
+  .gate-card {
+    width: min(340px, 100%); background: var(--panel-solid);
+    border: 1px solid var(--border); border-radius: 14px; padding: 20px;
+    display: flex; flex-direction: column; gap: 12px; text-align: center;
+    box-shadow: 0 18px 50px rgba(0,0,0,0.55);
+  }
+  .gate-card h2 { margin: 0; font-size: 17px; }
+  .lang-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .lang-btn {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 9px; padding: 7px 8px; cursor: pointer; font-size: 12.5px; font-weight: 600;
+  }
+  .lang-btn.active { border-color: var(--accent); color: var(--text); background: rgba(201,60,208,0.18); }
+  #gate-key {
+    text-align: center; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 17px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase;
+    padding: 10px 12px;
+  }
+  #gate-err { color: var(--danger); font-size: 12px; min-height: 16px; }
+  /* Админ-панель управления ключами */
+  #admin-modal {
+    position: fixed; inset: 0; z-index: 95;
+    background: rgba(0,0,0,0.65); backdrop-filter: blur(6px);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  #admin-modal.open { display: flex; }
+  .admin-card {
+    width: min(400px, 100%); max-height: 85dvh;
+    background: var(--panel-solid); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px;
+    display: flex; flex-direction: column; gap: 10px;
+    box-shadow: 0 18px 50px rgba(0,0,0,0.6);
+  }
+  .admin-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .admin-list { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; max-height: 50dvh; }
+  .key-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-weight: 700; letter-spacing: 1.5px; color: var(--accent);
+  }
 </style>
 </head>
 <body>
+
+<!-- Админ-панель -->
+<div id="admin-modal">
+  <div class="admin-card">
+    <div class="admin-head">
+      <strong id="admin-title">👑 Ключи доступа</strong>
+      <button id="admin-close" class="btn sm">✕</button>
+    </div>
+    <div id="admin-hint" class="hint">Создайте ключ для другого пользователя. У него будет отдельный профиль без ваших данных и без админки.</div>
+    <div class="row">
+      <input id="admin-label" type="text" placeholder="Имя / заметка (необязательно)">
+      <button id="admin-create-btn" class="btn sm primary">+ Ключ</button>
+    </div>
+    <div id="admin-status" class="hint"></div>
+    <div id="admin-list" class="admin-list"></div>
+  </div>
+</div>
+
+<!-- Экран доступа по 10-значному ключу -->
+<div id="gate-overlay">
+  <div class="gate-card">
+    <div class="lang-switch">
+      <button type="button" class="lang-btn active" data-lang="ru">🇷🇺 Русский</button>
+      <button type="button" class="lang-btn" data-lang="en">🇬🇧 English</button>
+    </div>
+    <h2 id="gate-title">🔐 Доступ к IMVU 3D</h2>
+    <div id="gate-hint" class="hint">Введите 10-значный ключ из терминала для входа.</div>
+    <input id="gate-key" type="text" maxlength="10" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXXXXXXXX">
+    <button id="gate-submit" class="btn primary" type="button">Войти</button>
+    <div id="gate-err"></div>
+  </div>
+</div>
 
 <div id="stage">
   <div id="canvas-host"></div>
@@ -1669,14 +2018,14 @@ WEB_HTML = r"""<!DOCTYPE html>
   <h1>IMVU 3D</h1>
   <p id="idle-sub">Откройте меню ☰ → «⚙ Вход», чтобы войти в комнату, затем нажмите «Запустить 3D».</p>
   <div class="opts">
-    <label>Масштаб:
+    <label><span id="lbl-scale">Масштаб:</span>
       <select id="scale-sel" style="width:auto">
         <option value="0.75">0.75x</option>
         <option value="1" selected>1.0x</option>
         <option value="auto">HiDPI</option>
       </select>
     </label>
-    <label><input id="sound-cb" type="checkbox"> Звуки</label>
+    <label><input id="sound-cb" type="checkbox"> <span id="lbl-sound">Звуки</span></label>
   </div>
   <button id="start3d-btn" class="btn primary" disabled>▶ Запустить 3D</button>
 </div>
@@ -1686,15 +2035,20 @@ WEB_HTML = r"""<!DOCTYPE html>
 <aside id="drawer">
   <div class="drawer-head">
     <strong id="drawer-room">⚪ Не в комнате</strong>
-    <button id="drawer-close" class="btn sm">✕</button>
+    <div class="row" style="gap:4px">
+      <button id="admin-btn" class="btn sm" style="display:none" title="Админка">👑</button>
+      <button id="lang-toggle-btn" class="btn sm" title="RU / EN">RU</button>
+      <button id="lock-btn" class="btn sm" title="Заблокировать">🔒</button>
+      <button id="drawer-close" class="btn sm">✕</button>
+    </div>
   </div>
   <div class="drawer-tabs">
     <button class="d-tab active" data-pane="people">👥 Люди</button>
     <button class="d-tab" data-pane="worn">🧥 Надето</button>
     <button class="d-tab" data-pane="triggers">⚡ Триггеры</button>
-    <button class="d-tab" data-pane="imvu">👔 IMVU</button>
+    <button class="d-tab" data-pane="imvu">👔 Наряды</button>
     <button class="d-tab" data-pane="inv">📦 Вещи</button>
-    <button class="d-tab" data-pane="mine">🎒 Мои</button>
+    <button class="d-tab" data-pane="mine">🎒 Заметки</button>
     <button class="d-tab" data-pane="room">⚙ Вход</button>
   </div>
   <div class="drawer-body">
@@ -1704,7 +2058,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         <input id="npc-name" type="text" placeholder="Имя нового NPC…">
         <button id="npc-add-btn" class="btn sm primary">+ NPC</button>
       </div>
-      <div class="hint">Нажмите «🎮», чтобы управлять персонажем, смотреть его триггеры/вещи и переодевать.</div>
+      <div id="lbl-people-hint" class="hint">Нажмите «🎮», чтобы управлять персонажем, смотреть его триггеры/вещи и переодевать.</div>
       <div id="people-list" class="card-list"></div>
     </div>
 
@@ -1752,7 +2106,6 @@ WEB_HTML = r"""<!DOCTYPE html>
       </select>
       <div id="inv-status" class="hint">Клик надевает/снимает вещь на управляемого персонажа.</div>
       <div id="inv-grid" class="grid-outfits"></div>
-      <button id="inv-more-btn" class="btn sm" style="display:none;width:100%">⬇ Загрузить ещё</button>
     </div>
 
     <!-- ВАШИ НАРЯДЫ / МЕБЕЛЬ / КОРОБКИ -->
@@ -1783,38 +2136,82 @@ WEB_HTML = r"""<!DOCTYPE html>
       <div id="mine-list" class="card-list"></div>
     </div>
 
-    <!-- ВХОД В КОМНАТУ И АВТОРИЗАЦИЯ -->
+    <!-- ВХОД В КОМНАТУ, ПОИСК И АВТОРИЗАЦИЯ -->
     <div class="d-pane" id="pane-room">
-      <div class="hint">Комната IMVU</div>
+      <div id="lbl-manual-room" class="hint">Ручной вход (ID или ссылка)</div>
       <input id="room-input" type="text" placeholder="Ссылка или ID (211802880-163)">
       <div class="row">
         <button id="enter-btn" class="btn primary" style="flex:1">Войти</button>
         <button id="leave-btn" class="btn danger" style="flex:1" disabled>Выйти</button>
       </div>
-      <hr style="border:none;border-top:1px solid var(--border);margin:6px 0">
-      <div class="hint">Аккаунт IMVU</div>
-      <input id="login-user" type="text" placeholder="Логин">
-      <input id="login-pass" type="password" placeholder="Пароль">
-      <input id="login-2fa" type="text" placeholder="2FA код (если нужен)">
-      <button id="login-btn" class="btn primary">Авторизоваться</button>
-      <div id="auth-status" class="hint"></div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
+      <div class="room-subtabs">
+        <button class="r-tab active" data-rtab="public">🌐 Публ.</button>
+        <button class="r-tab" data-rtab="my">🔒 Мои</button>
+        <button class="r-tab" data-rtab="recent">🕒 Нед.</button>
+        <button class="r-tab" data-rtab="fav">⭐ Избр.</button>
+      </div>
+      <div id="rooms-search-bar" class="row">
+        <input id="rooms-q" type="text" placeholder="Поиск публичных комнат…">
+        <select id="rooms-lang" style="width:74px;flex-shrink:0">
+          <option value="">Все</option>
+          <option value="ru" selected>RU</option>
+          <option value="en">EN</option>
+          <option value="es">ES</option>
+          <option value="pt">PT</option>
+          <option value="fr">FR</option>
+          <option value="de">DE</option>
+        </select>
+        <button id="rooms-go-btn" class="btn sm primary" title="Найти">🔍</button>
+      </div>
+      <div id="rooms-status" class="hint">Нажмите на комнату для входа.</div>
+      <div id="rooms-list" class="card-list"></div>
+      <button id="rooms-more-btn" class="btn sm" style="display:none;width:100%">⬇ Загрузить ещё</button>
+
+      <details class="auth-box" id="auth-details">
+        <summary>🔑 Аккаунт IMVU</summary>
+        <div class="auth-inner">
+          <input id="login-user" type="text" placeholder="Логин">
+          <input id="login-pass" type="password" placeholder="Пароль">
+          <input id="login-2fa" type="text" placeholder="2FA код (если нужен)">
+          <button id="login-btn" class="btn primary">Авторизоваться</button>
+          <div id="auth-status" class="hint"></div>
+        </div>
+      </details>
     </div>
   </div>
 </aside>
 
-<!-- Панель 3D-редактора -->
+<!-- Панель 3D-редактора мебели и поз -->
 <div id="edit-bar" class="edit-bar">
-  <select id="edit-furni-sel" title="Выбрать мебель или позу">
-    <option value="">— Мебель / Поза —</option>
-  </select>
-  <button class="btn sm" data-gizmo="DISABLED" title="Без гизмо (перенос по узлам)">✋</button>
-  <button class="btn sm active" data-gizmo="TRANSLATE" title="Сдвиг (XYZ)">✥</button>
-  <button class="btn sm" data-gizmo="ROTATE_Y_ONLY" title="Поворот (Y)">↻</button>
-  <button class="btn sm" data-gizmo="ROTATE" title="3D Поворот">🌐</button>
-  <button class="btn sm" data-gizmo="SCALE" title="Размер">⤢</button>
-  <button id="edit-focus-btn" class="btn sm" title="Камера на предмет" disabled>🎯</button>
-  <button id="edit-reset-btn" class="btn sm" title="Сбросить трансформацию" disabled>↺</button>
-  <button id="edit-del-btn" class="btn sm danger" title="Удалить предмет" disabled>🗑</button>
+  <div class="edit-row">
+    <select id="edit-furni-sel" title="Выбрать мебель или позу">
+      <option value="">— Мебель / Поза —</option>
+    </select>
+    <button class="btn sm active" data-gizmo="PREVIEW" title="Пульт (позы + можно садиться)">🎮</button>
+    <button class="btn sm" data-gizmo="TRANSLATE" title="3D Гизмо: Сдвиг">✥</button>
+    <button class="btn sm" data-gizmo="ROTATE_Y_ONLY" title="3D Гизмо: Поворот Y">↻</button>
+    <button class="btn sm" data-gizmo="ROTATE" title="3D Гизмо: 3D Поворот">🌐</button>
+    <button class="btn sm" data-gizmo="SCALE" title="3D Гизмо: Размер">⤢</button>
+    <button id="edit-focus-btn" class="btn sm" title="Камера на предмет" disabled>🎯</button>
+    <button id="edit-reset-btn" class="btn sm" title="Сбросить трансформацию" disabled>↺</button>
+    <button id="edit-del-btn" class="btn sm danger" title="Удалить предмет" disabled>🗑</button>
+  </div>
+  <div class="edit-row" id="edit-pad">
+    <button id="edit-step-btn" class="btn sm" title="Шаг перемещения">0.5</button>
+    <button class="btn sm" data-move="x:-1" title="X -" disabled>◀</button>
+    <button class="btn sm" data-move="x:1" title="X +" disabled>▶</button>
+    <button class="btn sm" data-move="z:-1" title="Z -" disabled>▲</button>
+    <button class="btn sm" data-move="z:1" title="Z +" disabled>▼</button>
+    <button class="btn sm" data-move="y:1" title="Высота +" disabled>⬆</button>
+    <button class="btn sm" data-move="y:-1" title="Высота -" disabled>⬇</button>
+    <button class="btn sm" data-rot="-1" title="Поворот влево" disabled>⟲</button>
+    <button class="btn sm" data-rot="1" title="Поворот вправо" disabled>⟳</button>
+    <button class="btn sm" data-scl="-1" title="Меньше" disabled>－</button>
+    <button class="btn sm" data-scl="1" title="Больше" disabled>＋</button>
+  </div>
+  <div id="edit-coords" class="edit-coords"></div>
 </div>
 
 <!-- Нижняя выдвижная плашка чата -->
@@ -1840,8 +2237,10 @@ WEB_HTML = r"""<!DOCTYPE html>
   let localOutfits = [];
   let imvuOutfits = [];
   let invItems = [];
-  let invNextUrl = "";
+  let invFiltered = [];
+  let invRendered = 0;
   let invLoading = false;
+  let invFromCache = false;
   let controlledUid = "";
   let customLooks = {};   // uid -> asset_url
   let activePids = {};    // uid -> [pid, ...] (точный список надетых вещей)
@@ -1893,7 +2292,8 @@ WEB_HTML = r"""<!DOCTYPE html>
       document.querySelectorAll(".d-tab").forEach(b => b.classList.toggle("active", b === btn));
       document.querySelectorAll(".d-pane").forEach(p => p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane));
       if (btn.dataset.pane === "imvu" && !imvuOutfits.length) loadImvuOutfits();
-      if (btn.dataset.pane === "inv" && !invItems.length) loadInventory(true);
+      if (btn.dataset.pane === "inv" && !invItems.length) loadInventory(false);
+      if (btn.dataset.pane === "room" && !roomsLoadedOnce) loadRooms(roomTab, true);
       if (btn.dataset.pane === "worn" || btn.dataset.pane === "triggers") refreshAvatarDetails(false);
     });
   });
@@ -1923,6 +2323,10 @@ WEB_HTML = r"""<!DOCTYPE html>
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body || {}),
     });
+    if (r.status === 401) {
+      showGate("");
+      return { ok: false, error: "Unauthorized" };
+    }
     return r.json();
   }
 
@@ -1945,7 +2349,9 @@ WEB_HTML = r"""<!DOCTYPE html>
     } else {
       const s = document.createElement("span");
       s.style.color = COLORS[msg.kind] || "#eef0f6";
-      s.textContent = msg.text || "";
+      s.dataset.kind = msg.kind || "";
+      s.dataset.rawText = msg.text || "";
+      s.textContent = translateChatText(msg.kind, msg.text || "");
       div.appendChild(s);
     }
     feed.appendChild(div);
@@ -1961,7 +2367,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 
   function updateTargetBadge() {
     const p = participants[controlledUid];
-    const name = !p ? "Вы" : (controlledUid === myUid ? "Вы" : (p.dname || p.uname));
+    const name = !p ? tr("you") : (controlledUid === myUid ? tr("you") : (p.dname || p.uname));
     $("target-name").textContent = name;
   }
 
@@ -1997,6 +2403,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     if (shouldBroadcast && uid === myUid && finalPids.length) {
       apiPost("/api/action", { action: "broadcast_outfit", pids: finalPids });
     }
+    viewer3D.syncDelta({ kind: 'avatar_look', uid, asset_url: res.asset_url, pids: finalPids });
     refreshAvatarDetails(true);
   }
 
@@ -2022,8 +2429,8 @@ WEB_HTML = r"""<!DOCTYPE html>
     const uid = controlledUid || myUid;
     const assetUrl = getControlledAssetUrl();
     if (!assetUrl) {
-      $("worn-status").textContent = "Нет активного аватара.";
-      $("trig-status").textContent = "Нет активного аватара.";
+      $("worn-status").textContent = tr("worn_no_av");
+      $("trig-status").textContent = tr("worn_no_av");
       $("worn-list").innerHTML = "";
       $("trig-grid").innerHTML = "";
       return;
@@ -2031,8 +2438,8 @@ WEB_HTML = r"""<!DOCTYPE html>
     const key = `${uid}|${assetUrl}|${(activePids[uid] || []).join(",")}`;
     if (!force && key === lastInfoKey) return;
     lastInfoKey = key;
-    $("worn-status").textContent = "Загружаю надетые предметы…";
-    $("trig-status").textContent = "Загружаю триггеры…";
+    $("worn-status").textContent = tr("worn_loading");
+    $("trig-status").textContent = tr("trig_loading");
     try {
       const data = await apiPost("/api/avatar_info", {
         asset_url: assetUrl,
@@ -2056,10 +2463,10 @@ WEB_HTML = r"""<!DOCTYPE html>
   function renderWornItems() {
     const box = $("worn-list");
     box.innerHTML = "";
-    $("worn-status").textContent = `Надето (${currentWornItems.length}) на ${$("target-name").textContent}:`;
+    $("worn-status").textContent = tr("worn_count", currentWornItems.length, $("target-name").textContent);
     if (invItems.length) renderInventory();
     if (!currentWornItems.length) {
-      box.innerHTML = '<div class="hint">Предметы не найдены.</div>';
+      box.innerHTML = `<div class="hint">${tr("worn_none")}</div>`;
       return;
     }
     for (const it of currentWornItems) {
@@ -2092,11 +2499,11 @@ WEB_HTML = r"""<!DOCTYPE html>
   async function removeWornPid(pid) {
     if (!viewer3D.running || !viewer3D.sceneEstablished) return;
     if (pid === "80" || pid === "191") {
-      $("worn-status").textContent = "Базовый скелет (#80/#191) снять нельзя.";
+      $("worn-status").textContent = tr("worn_base_err");
       return;
     }
     const uid = controlledUid || myUid;
-    $("worn-status").textContent = `Снимаю #${pid}…`;
+    $("worn-status").textContent = tr("worn_removing", pid);
     try {
       const cur = await ensureActivePids(uid);
       const next = cur.filter(x => x !== pid);
@@ -2112,9 +2519,9 @@ WEB_HTML = r"""<!DOCTYPE html>
     const filt = ($("trig-filter").value || "").trim().toLowerCase();
     grid.innerHTML = "";
     const list = currentTriggers.filter(t => !filt || t.toLowerCase().includes(filt));
-    $("trig-status").textContent = `Триггеров: ${list.length} (${$("target-name").textContent})`;
+    $("trig-status").textContent = tr("trig_count", list.length, $("target-name").textContent);
     if (!list.length) {
-      grid.innerHTML = '<div class="hint">Триггеры не найдены.</div>';
+      grid.innerHTML = `<div class="hint">${tr("trig_none")}</div>`;
       return;
     }
     for (const trig of list) {
@@ -2127,6 +2534,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         if (uid === myUid) {
           apiPost("/api/action", { action: "send_trigger", trigger: trig });
         }
+        viewer3D.syncDelta({ kind: 'trigger', uid, trigger: trig });
       });
       grid.appendChild(btn);
     }
@@ -2154,13 +2562,13 @@ WEB_HTML = r"""<!DOCTYPE html>
         card.appendChild(ph);
       }
       const title = (p.dname || p.uname) + (p.isNpc ? " (NPC)" : "");
-      const sub = `Место: ${p.seat_number || 1}${p.uid === controlledUid ? " • Управляется" : ""}`;
+      const sub = `${tr("seat")}: ${p.seat_number || 1}${p.uid === controlledUid ? " • " + tr("controlled") : ""}`;
       card.appendChild(makeInfoNode(title, sub));
 
       const ctrlBtn = document.createElement("button");
       ctrlBtn.className = "btn sm" + (p.uid === controlledUid ? " primary" : "");
       ctrlBtn.textContent = "🎮";
-      ctrlBtn.title = "Управлять";
+      ctrlBtn.title = tr("control");
       ctrlBtn.addEventListener("click", () => { setControlled(p.uid); toggleDrawer(false); });
       card.appendChild(ctrlBtn);
 
@@ -2207,12 +2615,12 @@ WEB_HTML = r"""<!DOCTYPE html>
 
   // --- Реальные наряды IMVU ---
   async function loadImvuOutfits() {
-    $("imvu-status").textContent = "Загружаю наряды с IMVU…";
+    $("imvu-status").textContent = tr("imvu_loading");
     try {
       const data = await (await fetch("/api/imvu_outfits", { cache: "no-store" })).json();
-      if (!data.ok) throw new Error(data.error || "Ошибка");
+      if (!data.ok) throw new Error(data.error || "Error");
       imvuOutfits = data.outfits || [];
-      $("imvu-status").textContent = `Найдено: ${imvuOutfits.length}. Клик наденет на управляемого.`;
+      $("imvu-status").textContent = tr("imvu_found", imvuOutfits.length);
       const grid = $("imvu-grid");
       grid.innerHTML = "";
       for (const o of imvuOutfits) {
@@ -2262,64 +2670,35 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
 
   // --- Инвентарь IMVU ---
-  async function loadInventory(reset = false) {
+  async function loadInventory(force = false) {
     if (invLoading) return;
     invLoading = true;
-    if (reset) {
-      invItems = [];
-      invNextUrl = "";
-      $("inv-grid").innerHTML = "";
-    }
-    $("inv-status").textContent = "Загружаю инвентарь…";
-    $("inv-more-btn").disabled = true;
+    $("inv-reload-btn").disabled = true;
+    $("inv-status").textContent = force ? tr("inv_refreshing") : tr("inv_loading");
     try {
-      const url = invNextUrl
-        ? "/api/inventory?next=" + encodeURIComponent(invNextUrl)
-        : "/api/inventory?start=0&limit=50";
+      const url = force ? "/api/inventory?force=1" : "/api/inventory";
       const data = await (await fetch(url, { cache: "no-store" })).json();
       if (!data.ok) throw new Error(data.error || "Ошибка");
-      const seen = new Set(invItems.map(x => x.pid));
-      for (const it of (data.items || [])) {
-        if (!seen.has(it.pid)) {
-          seen.add(it.pid);
-          invItems.push(it);
-        }
-      }
-      invNextUrl = data.next_url || "";
+      invItems = data.items || [];
+      invFromCache = !!data.cached;
       renderInventory();
     } catch (e) {
       $("inv-status").textContent = "Ошибка: " + e.message;
     } finally {
       invLoading = false;
-      $("inv-more-btn").disabled = false;
+      $("inv-reload-btn").disabled = false;
     }
   }
 
-  function renderInventory() {
+  function appendInvBatch() {
     const grid = $("inv-grid");
-    const q = ($("inv-search").value || "").trim().toLowerCase();
-    const filt = $("inv-filter").value;
+    if (invRendered >= invFiltered.length) return;
     const uid = controlledUid || myUid;
     const wornSet = new Set(activePids[uid] || []);
-
-    const filtered = invItems.filter(it => {
-      if (filt === "avatar" && it.kind !== "avatar") return false;
-      if (filt === "furniture" && it.kind !== "furniture") return false;
-      if (filt === "room" && it.kind !== "room") return false;
-      if (filt === "male" && it.gender !== "male") return false;
-      if (filt === "female" && it.gender !== "female") return false;
-      if (q) {
-        const hay = `${it.name} ${it.pid} ${(it.categories || []).join(" ")}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
-    $("inv-status").textContent = `Показано: ${filtered.length} из ${invItems.length}${invNextUrl ? "+" : ""}`;
-    $("inv-more-btn").style.display = invNextUrl ? "block" : "none";
-    grid.innerHTML = "";
-
-    for (const it of filtered) {
+    const end = Math.min(invRendered + 80, invFiltered.length);
+    const frag = document.createDocumentFragment();
+    for (let i = invRendered; i < end; i++) {
+      const it = invFiltered[i];
       const isWorn = it.kind === "avatar" && wornSet.has(it.pid);
       const tile = document.createElement("div");
       tile.className = "outfit-tile" + (isWorn ? " worn" : "");
@@ -2335,8 +2714,33 @@ WEB_HTML = r"""<!DOCTYPE html>
       sp.title = `${it.name} (PID: ${it.pid})`;
       tile.appendChild(sp);
       tile.addEventListener("click", () => toggleInventoryItem(it));
-      grid.appendChild(tile);
+      frag.appendChild(tile);
     }
+    grid.appendChild(frag);
+    invRendered = end;
+  }
+
+  function renderInventory() {
+    const q = ($("inv-search").value || "").trim().toLowerCase();
+    const filt = $("inv-filter").value;
+
+    invFiltered = invItems.filter(it => {
+      if (filt === "avatar" && it.kind !== "avatar") return false;
+      if (filt === "furniture" && it.kind !== "furniture") return false;
+      if (filt === "room" && it.kind !== "room") return false;
+      if (filt === "male" && it.gender !== "male") return false;
+      if (filt === "female" && it.gender !== "female") return false;
+      if (q) {
+        const hay = `${it.name} ${it.pid} ${(it.categories || []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    $("inv-status").textContent = tr("inv_count", invFiltered.length, invItems.length) + (invFromCache ? tr("cache_tag") : "");
+    $("inv-grid").innerHTML = "";
+    invRendered = 0;
+    appendInvBatch();
   }
 
   async function toggleInventoryItem(it) {
@@ -2386,9 +2790,13 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
 
   $("inv-reload-btn").addEventListener("click", () => loadInventory(true));
-  $("inv-more-btn").addEventListener("click", () => loadInventory(false));
   $("inv-search").addEventListener("input", renderInventory);
   $("inv-filter").addEventListener("change", renderInventory);
+  document.querySelector(".drawer-body").addEventListener("scroll", e => {
+    if (!$("pane-inv").classList.contains("active")) return;
+    const el = e.target;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 250) appendInvBatch();
+  });
 
   // --- Локальные наряды / Мебель / Коробки ---
   function renderLocalOutfits() {
@@ -2483,7 +2891,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       renderLocalOutfits();
       $("mine-name").value = "";
       $("mine-pids").value = "";
-      $("mine-status").textContent = "Сохранено в «Мои».";
+      $("mine-status").textContent = tr("saved_mine");
     }
   });
   $("mine-reset-btn").addEventListener("click", () => {
@@ -2678,8 +3086,9 @@ WEB_HTML = r"""<!DOCTYPE html>
   // --- 3D Viewer ---
   const viewer3D = {
     NS: null, running: false, starting: false, sceneEstablished: false,
-    showSeats: true, editMode: false, selectedFid: "", gizmoMode: "TRANSLATE",
-    scale: 1, lastSceneData: null, customRoom: false,
+    showSeats: true, editMode: false, selectedFid: "", gizmoMode: "PREVIEW",
+    stepIdx: 1, unitScale: 1, furniTransforms: {}, furniParents: {}, _selfModifying: false,
+    scale: 1, lastSceneData: null, customRoom: false, pendingRoomSync: null, _applyingRemote: false,
     roomFurnis: [], localFurnis: [], furniSeq: 0,
     inhabited: {}, inhabitedAsset: {}, labelNodes: {}, _spawnTimer: null,
     canvas: null, gl: null, net: null, pTimer: null, fTimer: null,
@@ -2702,14 +3111,14 @@ WEB_HTML = r"""<!DOCTYPE html>
       $("edit-btn").style.display = show;
       $("stop3d-btn").style.display = show;
       if (!this.running) $("edit-bar").classList.remove("open");
-      if (!connected) $("idle-sub").textContent = "Откройте ☰ → «⚙ Вход», чтобы войти в комнату.";
-      else $("idle-sub").textContent = `Комната ${roomId} готова. Нажмите «Запустить 3D».`;
+      if (!connected) $("idle-sub").textContent = tr("idle_need_room");
+      else $("idle-sub").textContent = tr("idle_ready", roomId);
     },
 
     rebuildFurniSelect() {
       const sel = $("edit-furni-sel");
       const prev = this.selectedFid;
-      sel.innerHTML = '<option value="">— Мебель / Поза —</option>';
+      sel.innerHTML = `<option value="">${tr("furni_none")}</option>`;
       for (const f of this.roomFurnis) {
         const opt = document.createElement("option");
         opt.value = f.fid;
@@ -2730,14 +3139,24 @@ WEB_HTML = r"""<!DOCTYPE html>
         const sd = await (await fetch("/api/scene3d", { cache: "no-store" })).json();
         if (!sd.ok) throw new Error(sd.error);
         this.lastSceneData = sd;
+        try {
+          const rs = await (await fetch("/api/room_sync?room_id=" + encodeURIComponent(sd.room_id || roomId), { cache: "no-store" })).json();
+          if (rs && rs.ok) this.pendingRoomSync = rs;
+        } catch {}
         if (sd.current_outfit?.pids?.length && !activePids[myUid]) {
           activePids[myUid] = [...sd.current_outfit.pids];
         }
-        this.roomFurnis = (sd.scene_spec.furnitureSpecs || []).map(s => ({
-          fid: String(s.instanceId),
-          label: (s.isPoseProduct ? "Поза #" : "Мебель #") + s.instanceId,
-          isPose: !!s.isPoseProduct,
-        }));
+        this.furniParents = {};
+        this.furniTransforms = {};
+        this.roomFurnis = (sd.scene_spec.furnitureSpecs || []).map(s => {
+          const fid = String(s.instanceId);
+          if (s.attachmentNodeName) this.furniParents[fid] = String(s.attachmentNodeName);
+          return {
+            fid,
+            label: (s.isPoseProduct ? "Поза #" : "Мебель #") + s.instanceId,
+            isPose: !!s.isPoseProduct,
+          };
+        });
         this.rebuildFurniSelect();
 
         this.NS = await loadNS((t, p) => this.setProg(t, p));
@@ -2773,13 +3192,15 @@ WEB_HTML = r"""<!DOCTYPE html>
             if (!seat) return;
             const fid = String(seat.furnitureInstanceId ?? "0");
             const num = Number(seat.seatNumber ?? 1);
-            if (controlledUid === myUid) {
-              apiPost("/api/action", { action: "change_seat", seat_furni_id: fid, seat_number: num });
-            } else if (participants[controlledUid]) {
+            const isLocal = fid.startsWith("loc-f-") || this.localFurnis.includes(fid);
+            if (participants[controlledUid]) {
               participants[controlledUid].seat_furni_id = fid;
               participants[controlledUid].seat_number = num;
               this.upsertAvatar(participants[controlledUid], false);
               renderPeople();
+            }
+            if (controlledUid === myUid && !isLocal) {
+              apiPost("/api/action", { action: "change_seat", seat_furni_id: fid, seat_number: num });
             }
           },
           changedPreviewAvatarSeat: () => {},
@@ -2792,7 +3213,7 @@ WEB_HTML = r"""<!DOCTYPE html>
           loaderStatsOutput: () => {},
           firstFrameRendered: () => {},
           videoIconWasClicked: () => {},
-          modifiedFurniture: () => {},
+          modifiedFurniture: () => { if (!this._selfModifying && this.selectedFid) { delete this.furniTransforms[this.selectedFid]; this._renderEditCoords(); } },
           updatedFurniture: (fid, selected) => {
             if (!this.editMode) return;
             this.selectedFid = selected ? String(fid || "") : "";
@@ -2864,6 +3285,8 @@ WEB_HTML = r"""<!DOCTYPE html>
           }
         }
         refreshAvatarDetails(true);
+        this.applyRoomSyncSnapshot(this.pendingRoomSync);
+        this.pendingRoomSync = null;
       };
 
       const comp = NS.LoadCompletion.implement({
@@ -2929,23 +3352,175 @@ WEB_HTML = r"""<!DOCTYPE html>
       try { this.policy?.focusOnAvatar(String(uid || controlledUid || myUid), true); } catch {}
     },
 
+    _detectUnitScale() {
+      const specs = this.lastSceneData?.scene_spec?.furnitureSpecs || [];
+      let maxAbs = 0;
+      for (const s of specs) {
+        maxAbs = Math.max(maxAbs, Math.abs(Number(s.x) || 0), Math.abs(Number(s.y) || 0), Math.abs(Number(s.z) || 0));
+      }
+      this.unitScale = maxAbs > 40 ? 1000 : 1;
+      this._updateStepBtn();
+    },
+
+    _getSteps() {
+      return this.unitScale > 1
+        ? { move: [25, 100, 400], rot: [5, 15, 45], scl: [0.05, 0.15, 0.3], lbl: ["25", "100", "400"] }
+        : { move: [0.05, 0.25, 1.0], rot: [5, 15, 45], scl: [0.05, 0.15, 0.3], lbl: ["0.05", "0.25", "1.0"] };
+    },
+
+    _updateStepBtn() {
+      const btn = $("edit-step-btn");
+      if (btn) btn.textContent = this._getSteps().lbl[this.stepIdx];
+    },
+
+    cycleStep() {
+      this.stepIdx = (this.stepIdx + 1) % 3;
+      this._updateStepBtn();
+    },
+
+    _readVec3(v) {
+      if (!v) return null;
+      if (Array.isArray(v) || ArrayBuffer.isView(v)) {
+        return [Number(v[0]) || 0, Number(v[1]) || 0, Number(v[2]) || 0];
+      }
+      if (typeof v === "object") {
+        if ("x" in v || "y" in v || "z" in v) return [Number(v.x) || 0, Number(v.y) || 0, Number(v.z) || 0];
+        if ("yaw" in v || "pitch" in v || "roll" in v) return [Number(v.yaw) || 0, Number(v.pitch) || 0, Number(v.roll) || 0];
+        if (typeof v.get === "function") return [Number(v.get(0)) || 0, Number(v.get(1)) || 0, Number(v.get(2)) || 0];
+      }
+      return null;
+    },
+
+    _yprToQuat(yaw, pitch, roll) {
+      const cy = Math.cos(yaw * 0.5), sy = Math.sin(yaw * 0.5);
+      const cp = Math.cos(pitch * 0.5), sp = Math.sin(pitch * 0.5);
+      const cr = Math.cos(roll * 0.5), sr = Math.sin(roll * 0.5);
+      return [
+        cy * sp * cr + sy * cp * sr,
+        sy * cp * cr - cy * sp * sr,
+        cy * cp * sr - sy * sp * cr,
+        cy * cp * cr + sy * sp * sr,
+      ];
+    },
+
+    _readFurniTransform(fid) {
+      if (this.furniTransforms[fid]) return this.furniTransforms[fid];
+      let x = 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0, scale = 1;
+      const spec = (this.lastSceneData?.scene_spec?.furnitureSpecs || []).find(s => String(s.instanceId) === fid);
+      if (spec) {
+        x = Number(spec.x) || 0; y = Number(spec.y) || 0; z = Number(spec.z) || 0;
+        yaw = Number(spec.yaw) || 0; pitch = Number(spec.pitch) || 0; roll = Number(spec.roll) || 0;
+        scale = Number(spec.scale) || 1;
+      }
+      try {
+        const off = this._readVec3(this.policy?.getFurnitureOffset?.(fid));
+        if (off) {
+          [x, y, z] = off;
+          if (Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) > 40 && this.unitScale === 1) {
+            this.unitScale = 1000;
+            this._updateStepBtn();
+          }
+        }
+      } catch {}
+      try {
+        const ypr = this._readVec3(this.policy?.getFurnitureYawPitchRoll?.(fid));
+        if (ypr) [yaw, pitch, roll] = ypr;
+      } catch {}
+      if (Math.max(Math.abs(yaw), Math.abs(pitch), Math.abs(roll)) > 6.5) {
+        const k = Math.PI / 180;
+        yaw *= k; pitch *= k; roll *= k;
+      }
+      try {
+        const sc = this.policy?.getFurnitureScale?.(fid);
+        if (typeof sc === "number" && Number.isFinite(sc) && sc > 0) scale = sc;
+      } catch {}
+      const st = { x, y, z, yaw, pitch, roll, scale };
+      this.furniTransforms[fid] = st;
+      return st;
+    },
+
+    _applyFurniTransform(fid, broadcast = true) {
+      if (!fid || !this.policy) return;
+      const st = this._readFurniTransform(fid);
+      let pFid = "", pFan = this.furniParents[fid] || "";
+      if (this.gizmoMode !== "PREVIEW") {
+        try {
+          const p = this.policy.getParentFurnitureAttachmentNode?.(fid);
+          if (p && p.fan) {
+            pFid = String(p.fid || "");
+            pFan = String(p.fan || "");
+            this.furniParents[fid] = pFan;
+          }
+        } catch {}
+      }
+      if (!pFan) pFan = "furniture.Floor.01";
+      const q = this._yprToQuat(st.yaw, st.pitch, st.roll);
+      this._selfModifying = true;
+      try {
+        this.policy.modifyFurnitureItem(
+          "UNDO/REDO", fid, pFid, pFan, pFid, pFan,
+          q, [st.x, st.y, st.z, 0], st.scale
+        );
+      } catch (e) {
+        appendChat({ ts: "--:--", kind: "error", text: "Редактор: " + e.message });
+      } finally {
+        this._selfModifying = false;
+      }
+      this._renderEditCoords();
+      if (broadcast !== false) this.syncDelta({ kind: 'furni_modify', fid, transform: { ...st, pFid, pFan } });
+    },
+
+    nudgeSelected(axis, dir) {
+      if (!this.selectedFid || !this.policy) return;
+      const st = this._readFurniTransform(this.selectedFid);
+      const step = this._getSteps().move[this.stepIdx];
+      st[axis] = (Number(st[axis]) || 0) + dir * step;
+      this._applyFurniTransform(this.selectedFid);
+    },
+
+    rotateSelected(dir) {
+      if (!this.selectedFid || !this.policy) return;
+      const st = this._readFurniTransform(this.selectedFid);
+      const deg = this._getSteps().rot[this.stepIdx];
+      st.yaw = (Number(st.yaw) || 0) + dir * (deg * Math.PI / 180);
+      this._applyFurniTransform(this.selectedFid);
+    },
+
+    scaleSelected(dir) {
+      if (!this.selectedFid || !this.policy) return;
+      const st = this._readFurniTransform(this.selectedFid);
+      const step = this._getSteps().scl[this.stepIdx];
+      st.scale = Math.max(0.1, Math.min(8.0, (Number(st.scale) || 1) + dir * step));
+      this._applyFurniTransform(this.selectedFid);
+    },
+
+    _renderEditCoords() {
+      const el = $("edit-coords");
+      if (!el) return;
+      if (!this.selectedFid) { el.textContent = ""; return; }
+      const st = this._readFurniTransform(this.selectedFid);
+      const dec = this.unitScale > 1 ? 0 : 2;
+      const deg = Math.round(((st.yaw * 180 / Math.PI) % 360 + 360) % 360);
+      el.textContent = `X:${st.x.toFixed(dec)} Y:${st.y.toFixed(dec)} Z:${st.z.toFixed(dec)}  ↻${deg}°  ×${st.scale.toFixed(2)}`;
+    },
+
     toggleEditMode() {
       if (!this.running || !this.policy || !this.NS) return;
       this.editMode = !this.editMode;
       $("edit-btn").classList.toggle("active", this.editMode);
       $("edit-bar").classList.toggle("open", this.editMode);
+      this._detectUnitScale();
       try {
-        this.policy.setEditBehaviorMode(
-          this.editMode ? this.NS.BehaviorMode.EDIT : this.NS.BehaviorMode.PREVIEW
-        );
-        const seatsVis = this.editMode ? false : this.showSeats;
-        this.policy.setSeatSelectorsEnabled(seatsVis);
-        $("seats-btn").classList.toggle("active", seatsVis);
         if (this.editMode) {
-          this.setGizmo(this.gizmoMode);
+          if (!this.selectedFid && this.roomFurnis.length) {
+            this.selectedFid = this.roomFurnis[0].fid;
+          }
+          this.setGizmo(this.gizmoMode || "PREVIEW");
         } else {
-          this.selectedFid = "";
+          this.policy.setEditBehaviorMode(this.NS.BehaviorMode.PREVIEW);
           this.policy.setGizmoMode?.(this.NS.GizmoMode.DISABLED);
+          this.policy.setSeatSelectorsEnabled(this.showSeats);
+          $("seats-btn").classList.toggle("active", this.showSeats);
         }
       } catch (e) {
         appendChat({ ts: "--:--", kind: "error", text: "Редактор: " + e.message });
@@ -2956,28 +3531,43 @@ WEB_HTML = r"""<!DOCTYPE html>
     selectFurniture(fid) {
       this.selectedFid = String(fid || "");
       if (this.policy && this.selectedFid) {
-        try { this.policy.selectFurnitureItem?.(this.selectedFid); } catch {}
+        delete this.furniTransforms[this.selectedFid];
+        if (this.gizmoMode !== "PREVIEW") {
+          try { this.policy.selectFurnitureItem?.(this.selectedFid); } catch {}
+        }
         try { this.policy.focusOnFurniture?.(this.selectedFid); } catch {}
-        this.setGizmo(this.gizmoMode);
       }
       this._updateEditBar();
     },
 
     setGizmo(modeName) {
-      this.gizmoMode = modeName;
+      this.gizmoMode = modeName || "PREVIEW";
       document.querySelectorAll("#edit-bar [data-gizmo]").forEach(b => {
-        b.classList.toggle("active", b.dataset.gizmo === modeName);
+        b.classList.toggle("active", b.dataset.gizmo === this.gizmoMode);
       });
       if (!this.policy || !this.NS || !this.editMode) return;
       try {
-        const gm = this.NS.GizmoMode?.[modeName];
-        if (gm !== undefined) this.policy.setGizmoMode?.(gm);
+        if (this.gizmoMode === "PREVIEW") {
+          this.policy.setEditBehaviorMode(this.NS.BehaviorMode.PREVIEW);
+          this.policy.setGizmoMode?.(this.NS.GizmoMode.DISABLED);
+          this.policy.setSeatSelectorsEnabled(this.showSeats);
+          $("seats-btn").classList.toggle("active", this.showSeats);
+        } else {
+          this.policy.setEditBehaviorMode(this.NS.BehaviorMode.EDIT);
+          this.policy.setSeatSelectorsEnabled(false);
+          $("seats-btn").classList.remove("active");
+          if (this.selectedFid) {
+            try { this.policy.selectFurnitureItem?.(this.selectedFid); } catch {}
+          }
+          const gm = this.NS.GizmoMode?.[this.gizmoMode];
+          if (gm !== undefined) this.policy.setGizmoMode?.(gm);
+        }
       } catch {}
     },
 
     _updateEditBar() {
       let fid = this.selectedFid;
-      if (!fid && this.editMode && this.policy?.getSelectedFurnitureItemId) {
+      if (!fid && this.editMode && this.gizmoMode !== "PREVIEW" && this.policy?.getSelectedFurnitureItemId) {
         try { fid = String(this.policy.getSelectedFurnitureItemId() || ""); } catch {}
       }
       this.selectedFid = fid;
@@ -2986,6 +3576,10 @@ WEB_HTML = r"""<!DOCTYPE html>
       $("edit-focus-btn").disabled = !has;
       $("edit-reset-btn").disabled = !has;
       $("edit-del-btn").disabled = !has;
+      document.querySelectorAll("#edit-pad [data-move], #edit-pad [data-rot], #edit-pad [data-scl]").forEach(b => {
+        b.disabled = !has;
+      });
+      this._renderEditCoords();
     },
 
     focusSelectedFurniture() {
@@ -2995,13 +3589,8 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     resetSelectedFurniture() {
       if (!this.selectedFid || !this.policy) return;
-      try {
-        const p = this.policy.getParentFurnitureAttachmentNode(this.selectedFid);
-        this.policy.modifyFurnitureItem(
-          "UNDO/REDO", this.selectedFid, p.fid || "", p.fan || "",
-          p.fid || "", p.fan || "", [0, 0, 0, 1], [0, 0, 0, 0], 1
-        );
-      } catch {}
+      this.furniTransforms[this.selectedFid] = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, scale: 1 };
+      this._applyFurniTransform(this.selectedFid);
     },
 
     deleteSelectedFurniture() {
@@ -3012,7 +3601,10 @@ WEB_HTML = r"""<!DOCTYPE html>
           onSuccess: () => {}, onFailure: () => {}
         }).deleteLater();
         this.policy.removeFurnitureItem(fid, cb);
+        delete this.furniTransforms[fid];
+        delete this.furniParents[fid];
         this.localFurnis = this.localFurnis.filter(x => x !== fid);
+        this.syncDelta({ kind: 'furni_remove', fid });
         this.roomFurnis = this.roomFurnis.filter(x => x.fid !== fid);
         this.selectedFid = "";
         this.rebuildFurniSelect();
@@ -3020,17 +3612,29 @@ WEB_HTML = r"""<!DOCTYPE html>
       } catch {}
     },
 
-    addLocalFurniture(prod) {
+    addLocalFurniture(prod, forcedFid = '', forcedNode = '', broadcast = true) {
       if (!this.policy || !this.NS) return;
-      const fid = "loc-f-" + (++this.furniSeq);
+      const fid = forcedFid || ("loc-f-" + (++this.furniSeq));
       let node = "";
       try { node = this.policy.getNearestTargetFurnitureNodeIdWithoutAsset(prod.asset_url) || ""; } catch {}
+      if (forcedNode) node = forcedNode;
       if (!node) node = "furniture.Floor.01";
-      const comp = this.NS.AsyncCompletion.implement({ onSuccess: () => {}, onFailure: () => {} }).deleteLater();
+      this.furniParents[fid] = node;
+      this.furniTransforms[fid] = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, scale: 1 };
+      const comp = this.NS.AsyncCompletion.implement({
+        onSuccess: () => {
+          this.selectedFid = fid;
+          this.rebuildFurniSelect();
+          if (this.editMode) this._updateEditBar();
+        },
+        onFailure: () => {},
+      }).deleteLater();
       this.policy.addFurnitureItem(prod.asset_url, fid, "", node, Number(prod.category_id || 0), null, false, false, true, true, comp);
       this.localFurnis.push(fid);
       this.roomFurnis.unshift({ fid, label: prod.name || ("#" + prod.pid), isPose: true });
+      this.selectedFid = fid;
       this.rebuildFurniSelect();
+      if (this.editMode) this._updateEditBar();
     },
 
     clearLocalFurniture() {
@@ -3042,7 +3646,9 @@ WEB_HTML = r"""<!DOCTYPE html>
         } catch {}
       }
       this.roomFurnis = this.roomFurnis.filter(x => !this.localFurnis.includes(x.fid));
+      const oldFids = [...this.localFurnis];
       this.localFurnis = [];
+      if (oldFids.length) this.syncDelta({ kind: 'furni_clear_local', fids: oldFids });
       this.rebuildFurniSelect();
     },
 
@@ -3054,6 +3660,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       this.rebuildFurniSelect();
       const spec = { ...this.lastSceneData.scene_spec, roomAssetUrl, furnitureSpecs: [], participantSpecs: [] };
       this._establish(spec, this.lastSceneData.avatar_lights);
+      this.syncDelta({ kind: "room_shell", asset_url: roomAssetUrl, name: label || "" });
     },
 
     restoreOriginalRoom() {
@@ -3068,6 +3675,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       }));
       this.rebuildFurniSelect();
       this._establish(this.lastSceneData.scene_spec, this.lastSceneData.avatar_lights);
+      this.syncDelta({ kind: "room_shell_reset" });
     },
 
     _updateLabels(labels) {
@@ -3101,7 +3709,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       $("edit-bar").classList.remove("open");
       $("seats-btn").classList.toggle("active", this.showSeats);
       this.inhabited = {}; this.inhabitedAsset = {};
-      this.localFurnis = []; this.roomFurnis = []; this.customRoom = false;
+      this.localFurnis = []; this.roomFurnis = []; this.customRoom = false; this.furniTransforms = {}; this.furniParents = {};
       try { this.ro?.disconnect(); } catch {}
       try { this.fTimer?.stop(); this.fTimer?.delete(); } catch {}
       try { this.gesture?.delete(); } catch {}
@@ -3134,6 +3742,34 @@ WEB_HTML = r"""<!DOCTYPE html>
   $("edit-focus-btn").addEventListener("click", () => viewer3D.focusSelectedFurniture());
   $("edit-reset-btn").addEventListener("click", () => viewer3D.resetSelectedFurniture());
   $("edit-del-btn").addEventListener("click", () => viewer3D.deleteSelectedFurniture());
+  $("edit-step-btn").addEventListener("click", () => viewer3D.cycleStep());
+
+  function bindHold(btn, fn) {
+    let t1 = null, t2 = null;
+    const stop = () => { clearTimeout(t1); clearInterval(t2); t1 = t2 = null; };
+    btn.addEventListener("pointerdown", e => {
+      if (btn.disabled) return;
+      e.preventDefault();
+      fn();
+      stop();
+      t1 = setTimeout(() => { t2 = setInterval(fn, 85); }, 260);
+    });
+    btn.addEventListener("pointerup", stop);
+    btn.addEventListener("pointerleave", stop);
+    btn.addEventListener("pointercancel", stop);
+  }
+  document.querySelectorAll("#edit-pad [data-move]").forEach(btn => {
+    const [axis, dir] = btn.dataset.move.split(":");
+    bindHold(btn, () => viewer3D.nudgeSelected(axis, Number(dir)));
+  });
+  document.querySelectorAll("#edit-pad [data-rot]").forEach(btn => {
+    const dir = Number(btn.dataset.rot);
+    bindHold(btn, () => viewer3D.rotateSelected(dir));
+  });
+  document.querySelectorAll("#edit-pad [data-scl]").forEach(btn => {
+    const dir = Number(btn.dataset.scl);
+    bindHold(btn, () => viewer3D.scaleSelected(dir));
+  });
 
   // --- Чат, комната, логин ---
   function sendChat() {
@@ -3145,13 +3781,128 @@ WEB_HTML = r"""<!DOCTYPE html>
   $("chat-send").addEventListener("click", sendChat);
   $("chat-input").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
 
-  $("enter-btn").addEventListener("click", () => {
-    apiPost("/api/action", { action: "enter_room", room: $("room-input").value.trim() });
+  // --- Браузер комнат ---
+  let roomTab = "public";
+  let roomsList = [];
+  let roomsNextUrl = "";
+  let roomsLoading = false;
+  let roomsLoadedOnce = false;
+
+  function enterRoomById(rid) {
+    const val = String(rid || "").trim();
+    if (!val) return;
+    $("room-input").value = val;
+    apiPost("/api/action", { action: "enter_room", room: val });
     toggleDrawer(false);
+  }
+
+  async function loadRooms(tab, reset = true) {
+    if (roomsLoading) return;
+    roomTab = tab || roomTab;
+    roomsLoading = true;
+    roomsLoadedOnce = true;
+    document.querySelectorAll(".r-tab").forEach(b => b.classList.toggle("active", b.dataset.rtab === roomTab));
+    const isPub = roomTab === "public";
+    $("rooms-search-bar").style.display = "flex";
+    $("rooms-lang").style.display = isPub ? "block" : "none";
+    $("rooms-go-btn").style.display = isPub ? "inline-flex" : "none";
+    $("rooms-q").placeholder = isPub ? tr("rooms_q_pub") : tr("rooms_q_filt");
+    if (reset) {
+      roomsList = [];
+      roomsNextUrl = "";
+      $("rooms-list").innerHTML = "";
+    }
+    $("rooms-status").textContent = tr("rooms_loading");
+    $("rooms-more-btn").disabled = true;
+    try {
+      let url = `/api/rooms?tab=${encodeURIComponent(roomTab)}`;
+      if (!reset && roomsNextUrl) {
+        url += `&next=${encodeURIComponent(roomsNextUrl)}`;
+      } else if (isPub) {
+        const q = ($("rooms-q").value || "").trim();
+        const lang = $("rooms-lang").value || "";
+        if (q) url += `&q=${encodeURIComponent(q)}`;
+        if (lang) url += `&lang=${encodeURIComponent(lang)}`;
+      }
+      const data = await (await fetch(url, { cache: "no-store" })).json();
+      if (!data.ok) throw new Error(data.error || "Ошибка");
+      const seen = new Set(roomsList.map(x => x.room_id));
+      for (const r of (data.rooms || [])) {
+        if (!seen.has(r.room_id)) {
+          seen.add(r.room_id);
+          roomsList.push(r);
+        }
+      }
+      roomsNextUrl = data.next_url || "";
+      renderRooms(data.note || "");
+    } catch (e) {
+      $("rooms-status").textContent = "Ошибка: " + e.message;
+    } finally {
+      roomsLoading = false;
+      $("rooms-more-btn").disabled = false;
+    }
+  }
+
+  function renderRooms(note = "") {
+    const box = $("rooms-list");
+    box.innerHTML = "";
+    const q = roomTab !== "public" ? ($("rooms-q").value || "").trim().toLowerCase() : "";
+    const list = q
+      ? roomsList.filter(r =>
+          (r.name || "").toLowerCase().includes(q) ||
+          (r.owner || "").toLowerCase().includes(q) ||
+          (r.room_id || "").includes(q))
+      : roomsList;
+    const baseTxt = list.length
+      ? tr("rooms_count", `${list.length}${roomsNextUrl && !q ? "+" : ""}`)
+      : tr("rooms_none");
+    const noteTxt = (curLang === "en" && note === "IMVU ограничил поиск, показан список Explore")
+      ? "IMVU throttled search, showing Explore"
+      : note;
+    $("rooms-status").textContent = noteTxt ? `${baseTxt} (${noteTxt})` : baseTxt;
+    $("rooms-more-btn").style.display = (roomsNextUrl && !q) ? "block" : "none";
+
+    for (const r of list) {
+      const card = document.createElement("div");
+      card.className = "room-card";
+      if (r.image) {
+        const img = document.createElement("img");
+        img.className = "room-thumb";
+        img.loading = "lazy";
+        img.src = "/api/proxy?url=" + encodeURIComponent(r.image);
+        card.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "room-thumb";
+        ph.textContent = r.is_private ? "🔒" : "🏠";
+        card.appendChild(ph);
+      }
+      const tags = [];
+      if (r.is_private) tags.push(tr("priv_room"));
+      tags.push(`👥 ${r.occupancy}/${r.capacity}`);
+      if (r.language) tags.push(r.language);
+      if (r.rating === "AP") tags.push("AP");
+      if (r.owner) tags.push(r.owner);
+      card.appendChild(makeInfoNode(r.name, tags.join(" • ")));
+      card.title = `ID: ${r.room_id}`;
+      card.addEventListener("click", () => enterRoomById(r.room_id));
+      box.appendChild(card);
+    }
+  }
+
+  document.querySelectorAll(".r-tab").forEach(btn => {
+    btn.addEventListener("click", () => loadRooms(btn.dataset.rtab, true));
   });
+  $("rooms-go-btn").addEventListener("click", () => loadRooms("public", true));
+  $("rooms-q").addEventListener("keydown", e => { if (e.key === "Enter" && roomTab === "public") loadRooms("public", true); });
+  $("rooms-q").addEventListener("input", () => { if (roomTab !== "public") renderRooms(); });
+  $("rooms-lang").addEventListener("change", () => loadRooms("public", true));
+  $("rooms-more-btn").addEventListener("click", () => loadRooms(roomTab, false));
+
+  $("enter-btn").addEventListener("click", () => enterRoomById($("room-input").value));
   $("leave-btn").addEventListener("click", () => apiPost("/api/action", { action: "leave_room" }));
   $("login-btn").addEventListener("click", () => {
-    $("auth-status").textContent = "Отправляю…";
+    $("auth-status").textContent = tr("sending");
     apiPost("/api/action", {
       action: "login",
       username: $("login-user").value.trim(),
@@ -3163,19 +3914,602 @@ WEB_HTML = r"""<!DOCTYPE html>
   function applyState(conn, rid) {
     const prev = roomId;
     connected = conn; roomId = rid || "";
-    $("enter-btn").disabled = conn;
+    $("enter-btn").disabled = false;
     $("leave-btn").disabled = !conn;
-    $("drawer-room").textContent = conn ? `🟢 Комната ${rid}` : "⚪ Не в комнате";
+    $("drawer-room").textContent = conn ? `${tr("in_room")} ${rid}` : tr("not_in_room");
     if (viewer3D.running && (!conn || (prev && rid !== prev))) viewer3D.stop();
     viewer3D.updateUI();
   }
 
+  // --- Локализация RU / EN ---
+  const I18N = {
+    ru: {
+      gate_title: "🔐 Доступ к IMVU 3D",
+      gate_hint: "Введите 10-значный ключ из терминала для входа.",
+      gate_btn: "Войти",
+      gate_empty: "Введите 10-значный ключ.",
+      gate_bad: "Неверный ключ доступа.",
+      gate_err_net: "Ошибка соединения с сервером.",
+      you: "Вы",
+      menu: "Меню",
+      focus: "Камера на управляемого",
+      seats: "Показать/скрыть места",
+      edit: "Редактор мебели и поз",
+      fs: "Полный экран",
+      stop3d: "Выключить 3D",
+      scale: "Масштаб:",
+      sound: "Звуки",
+      start3d: "▶ Запустить 3D",
+      idle_need_room: "Откройте меню ☰ → «⚙ Вход», чтобы войти в комнату.",
+      idle_ready: "Комната {0} готова. Нажмите «Запустить 3D».",
+      not_in_room: "⚪ Не в комнате",
+      in_room: "🟢 Комната",
+      tab_people: "👥 Люди",
+      tab_worn: "🧥 Надето",
+      tab_triggers: "⚡ Триггеры",
+      tab_imvu: "👔 Наряды",
+      tab_inv: "📦 Вещи",
+      tab_mine: "🎒 Заметки",
+      tab_room: "⚙ Вход",
+      npc_ph: "Имя нового NPC…",
+      people_hint: "Нажмите «🎮», чтобы управлять персонажем, смотреть его триггеры/вещи и переодевать.",
+      seat: "Место",
+      controlled: "Управляется",
+      control: "Управлять",
+      worn_default: "Предметы на управляемом персонаже",
+      worn_count: "Надето ({0}) на {1}:",
+      worn_none: "Предметы не найдены.",
+      worn_loading: "Загружаю надетые предметы…",
+      worn_no_av: "Нет активного аватара.",
+      worn_base_err: "Базовый скелет (#80/#191) снять нельзя.",
+      worn_rm: "Снять предмет",
+      worn_removing: "Снимаю #{0}…",
+      trig_ph: "Поиск триггера…",
+      trig_hint: "Анимации текущего персонажа (для себя также отправляется *imvu:trigger в чат).",
+      trig_loading: "Загружаю триггеры…",
+      trig_count: "Триггеров: {0} ({1})",
+      trig_none: "Триггеры не найдены.",
+      imvu_reload: "🔄 Загрузить наряды с IMVU",
+      imvu_hint: "Наряды надеваются на текущего управляемого персонажа.",
+      imvu_loading: "Загружаю наряды с IMVU…",
+      imvu_found: "Найдено: {0}. Клик наденет на управляемого.",
+      imvu_wearing: "Надеваю «{0}»…",
+      imvu_worn: "Надето: {0}",
+      start3d_first: "Сначала запустите 3D.",
+      inv_ph: "Поиск по названию или PID…",
+      inv_all: "Все категории",
+      inv_avatar: "👕 Одежда и аксессуары",
+      inv_male: "♂ Мужское",
+      inv_female: "♀ Женское",
+      inv_furniture: "🪑 Мебель и позы",
+      inv_room: "🏠 Комнаты",
+      inv_hint: "Клик надевает/снимает вещь на управляемого персонажа.",
+      inv_loading: "Загружаю весь инвентарь…",
+      inv_refreshing: "Обновляю весь инвентарь с IMVU…",
+      inv_count: "Вещей: {0} из {1}",
+      cache_tag: " (кэш)",
+      placed: "Поставлено: {0}",
+      room_shell: "Коробка: {0}",
+      removing_name: "Снимаю «{0}»…",
+      wearing_name: "Надеваю «{0}»…",
+      mine_name_ph: "Название (необязательно)",
+      mine_pids_ph: "PID или ссылка (можно несколько через пробел)",
+      base_cur: "База: Текущий",
+      base_m: "♂ Чистый (191)",
+      base_f: "♀ Чистый (80)",
+      kind_auto: "Тип: Авто",
+      kind_av: "👕 Аватар",
+      kind_furn: "🪑 Мебель/Поза",
+      kind_room: "🏠 Коробка",
+      apply: "Применить",
+      save: "💾 Сохранить",
+      reset_btn: "↩ Сбросить образ / комнату",
+      mine_hint: "Локальные наборы (работают без покупки).",
+      enter_pid: "Введите PID или ссылку.",
+      enter_pid_save: "Введите PID для сохранения.",
+      applying: "Применяю…",
+      saved_mine: "Сохранено в «Заметки».",
+      reset_done: "Сброшено.",
+      worn_on: "Надето на {0}",
+      manual_room: "Ручной вход (ID или ссылка)",
+      room_ph: "Ссылка или ID (211802880-163)",
+      enter: "Войти",
+      leave: "Выйти",
+      rtab_pub: "🌐 Публ.",
+      rtab_my: "🔒 Мои",
+      rtab_rec: "🕒 Нед.",
+      rtab_fav: "⭐ Избр.",
+      rooms_q_pub: "Поиск публичных комнат…",
+      rooms_q_filt: "Фильтр по названию…",
+      lang_all: "Все",
+      rooms_hint: "Нажмите на комнату для входа.",
+      rooms_loading: "Загружаю комнаты…",
+      rooms_count: "Комнат: {0}",
+      rooms_none: "Комнаты не найдены.",
+      load_more: "⬇ Загрузить ещё",
+      priv_room: "🔒 Приватная",
+      imvu_acc: "🔑 Аккаунт IMVU",
+      login_u: "Логин",
+      login_p: "Пароль",
+      login_2fa: "2FA код (если нужен)",
+      login_btn: "Авторизоваться",
+      sending: "Отправляю…",
+      furni_none: "— Мебель / Поза —",
+      pose_lbl: "Поза #",
+      furni_lbl: "Мебель #",
+      chat_ph: "Сообщение…",
+      err_prefix: "Ошибка: ",
+      lock_title: "Заблокировать доступ",
+      admin_title: "👑 Ключи доступа",
+      admin_hint: "Создайте ключ для другого пользователя. У него будет отдельный профиль без ваших данных и без админки.",
+      admin_label_ph: "Имя / заметка (необязательно)",
+      admin_create: "+ Ключ",
+      admin_empty: "Пользовательских ключей пока нет.",
+      admin_copied: "Ключ скопирован: {0}",
+      admin_created: "Создан ключ: {0}",
+      admin_deleted: "Ключ удалён.",
+      admin_online: "В комнате {0}",
+      admin_offline: "Оффлайн",
+    },
+    en: {
+      gate_title: "🔐 IMVU 3D Access",
+      gate_hint: "Enter the 10-character key from the terminal.",
+      gate_btn: "Unlock",
+      gate_empty: "Enter the 10-character key.",
+      gate_bad: "Invalid access key.",
+      gate_err_net: "Server connection error.",
+      you: "You",
+      menu: "Menu",
+      focus: "Focus controlled avatar",
+      seats: "Toggle seat nodes",
+      edit: "Furniture & pose editor",
+      fs: "Fullscreen",
+      stop3d: "Stop 3D",
+      scale: "Scale:",
+      sound: "Sound",
+      start3d: "▶ Start 3D",
+      idle_need_room: "Open menu ☰ → '⚙ Rooms' to join a room.",
+      idle_ready: "Room {0} is ready. Click 'Start 3D'.",
+      not_in_room: "⚪ Not in room",
+      in_room: "🟢 Room",
+      tab_people: "👥 People",
+      tab_worn: "🧥 Worn",
+      tab_triggers: "⚡ Triggers",
+      tab_imvu: "👔 Outfits",
+      tab_inv: "📦 Inventory",
+      tab_mine: "🎒 Notes",
+      tab_room: "⚙ Rooms",
+      npc_ph: "New NPC name…",
+      people_hint: "Click '🎮' to control an avatar, view its items/triggers and change outfits.",
+      seat: "Seat",
+      controlled: "Controlled",
+      control: "Control",
+      worn_default: "Items worn by controlled avatar",
+      worn_count: "Worn ({0}) on {1}:",
+      worn_none: "No items found.",
+      worn_loading: "Loading worn items…",
+      worn_no_av: "No active avatar.",
+      worn_base_err: "Base body (#80/#191) cannot be removed.",
+      worn_rm: "Remove item",
+      worn_removing: "Removing #{0}…",
+      trig_ph: "Search trigger…",
+      trig_hint: "Current avatar actions (also sends *imvu:trigger to chat for yourself).",
+      trig_loading: "Loading triggers…",
+      trig_count: "Triggers: {0} ({1})",
+      trig_none: "No triggers found.",
+      imvu_reload: "🔄 Load IMVU Outfits",
+      imvu_hint: "Outfits are equipped onto the currently controlled avatar.",
+      imvu_loading: "Loading outfits from IMVU…",
+      imvu_found: "Found: {0}. Click to equip.",
+      imvu_wearing: "Equipping '{0}'…",
+      imvu_worn: "Equipped: {0}",
+      start3d_first: "Start 3D first.",
+      inv_ph: "Search by name or PID…",
+      inv_all: "All categories",
+      inv_avatar: "👕 Clothing & Accessories",
+      inv_male: "♂ Male",
+      inv_female: "♀ Female",
+      inv_furniture: "🪑 Furniture & Poses",
+      inv_room: "🏠 Rooms",
+      inv_hint: "Click to equip/unequip item on the controlled avatar.",
+      inv_loading: "Loading full inventory…",
+      inv_refreshing: "Refreshing full inventory from IMVU…",
+      inv_count: "Items: {0} of {1}",
+      cache_tag: " (cached)",
+      placed: "Placed: {0}",
+      room_shell: "Room shell: {0}",
+      removing_name: "Removing '{0}'…",
+      wearing_name: "Equipping '{0}'…",
+      mine_name_ph: "Name (optional)",
+      mine_pids_ph: "PID or URL (space-separated for multiple)",
+      base_cur: "Base: Current",
+      base_m: "♂ Clean (191)",
+      base_f: "♀ Clean (80)",
+      kind_auto: "Type: Auto",
+      kind_av: "👕 Avatar",
+      kind_furn: "🪑 Furniture/Pose",
+      kind_room: "🏠 Room Shell",
+      apply: "Apply",
+      save: "💾 Save",
+      reset_btn: "↩ Reset look / room",
+      mine_hint: "Local sets (work without owning).",
+      enter_pid: "Enter a PID or URL.",
+      enter_pid_save: "Enter a PID to save.",
+      applying: "Applying…",
+      saved_mine: "Saved to Notes.",
+      reset_done: "Reset complete.",
+      worn_on: "Equipped on {0}",
+      manual_room: "Manual entry (ID or URL)",
+      room_ph: "Room URL or ID (211802880-163)",
+      enter: "Enter",
+      leave: "Leave",
+      rtab_pub: "🌐 Public",
+      rtab_my: "🔒 My",
+      rtab_rec: "🕒 Recent",
+      rtab_fav: "⭐ Fav",
+      rooms_q_pub: "Search public rooms…",
+      rooms_q_filt: "Filter by name…",
+      lang_all: "All",
+      rooms_hint: "Click a room to enter.",
+      rooms_loading: "Loading rooms…",
+      rooms_count: "Rooms: {0}",
+      rooms_none: "No rooms found.",
+      load_more: "⬇ Load more",
+      priv_room: "🔒 Private",
+      imvu_acc: "🔑 IMVU Account",
+      login_u: "Username",
+      login_p: "Password",
+      login_2fa: "2FA code (if needed)",
+      login_btn: "Sign In",
+      sending: "Sending…",
+      furni_none: "— Furniture / Pose —",
+      pose_lbl: "Pose #",
+      furni_lbl: "Furniture #",
+      chat_ph: "Message…",
+      err_prefix: "Error: ",
+      lock_title: "Lock access",
+      admin_title: "👑 Access Keys",
+      admin_hint: "Create a key for another user. They get an isolated session without your cookies or admin panel.",
+      admin_label_ph: "Name / note (optional)",
+      admin_create: "+ Key",
+      admin_empty: "No user keys yet.",
+      admin_copied: "Key copied: {0}",
+      admin_created: "Created key: {0}",
+      admin_deleted: "Key revoked.",
+      admin_online: "In room {0}",
+      admin_offline: "Offline",
+    },
+  };
+
+  let curLang = localStorage.getItem("imvu_lang") === "en" ? "en" : "ru";
+  let eventSource = null;
+  let appInitialized = false;
+  let isAdmin = false;
+
+  function tr(key, ...args) {
+    let s = (I18N[curLang] && I18N[curLang][key]) || I18N.ru[key] || key;
+    args.forEach((a, i) => { s = s.replace(`{${i}}`, String(a ?? "")); });
+    return s;
+  }
+  function translateChatText(kind, text) {
+    const s = String(text || "");
+    if (curLang !== "en" || kind === "chat" || kind === "self") return s;
+    const exact = {
+      "Вы вышли из комнаты.": "You left the room.",
+      "Вы не в комнате.": "You are not in a room.",
+      "Переподключение через 5 сек…": "Reconnecting in 5s…",
+      "Неверный ID комнаты (пример: 211802880-163).": "Invalid room ID (example: 211802880-163).",
+      "Сначала авторизуйтесь в меню ☰ → ⚙ Вход.": "Sign in first via ☰ → ⚙ Rooms.",
+    };
+    if (exact[s]) return exact[s];
+    const rules = [
+      [/^Вхожу в комнату (.+?)…$/, "Joining room $1…"],
+      [/^Вы вошли в комнату (.+?)\.$/, "Joined room $1."],
+      [/^➡ Вошёл: (.+)$/, "➡ Joined: $1"],
+      [/^⬅ Вышел: (.+)$/, "⬅ Left: $1"],
+      [/^🔄 Обновил образ: (.+)$/, "🔄 Updated outfit: $1"],
+      [/^Ошибка входа: (.+)$/, "Join error: $1"],
+      [/^Ошибка смены места: (.+)$/, "Seat change error: $1"],
+      [/^REST ошибка: (.+)$/, "REST error: $1"],
+      [/^WS ошибка: (.+)$/, "WS error: $1"],
+      [/^3D ошибка: (.+)$/, "3D error: $1"],
+      [/^Редактор: (.+)$/, "Editor: $1"],
+    ];
+    for (const [re, rep] of rules) {
+      if (re.test(s)) return s.replace(re, rep);
+    }
+    return s;
+  }
+
+  function translateAuthText(text) {
+    const s = String(text || "");
+    if (curLang !== "en") return s;
+    if (s === "Не авторизован") return "Not signed in";
+    const rules = [
+      [/^Авторизован \(ID: (\d+)\)$/, "Signed in (ID: $1)"],
+      [/^Вход выполнен \(ID: (\d+)\)$/, "Signed in (ID: $1)"],
+      [/^Код 2FA отправлен на (.+)$/, "2FA code sent to $1"],
+      [/^Ошибка авторизации: (.+)$/, "Auth error: $1"],
+      [/^Не удалось извлечь данные сессии\.$/, "Failed to extract session data."],
+    ];
+    for (const [re, rep] of rules) {
+      if (re.test(s)) return s.replace(re, rep);
+    }
+    return s;
+  }
+
+  function setAuthStatusText(raw) {
+    const el = $("auth-status");
+    if (!el) return;
+    el.dataset.rawAuth = raw || "";
+    el.textContent = translateAuthText(raw || "");
+  }
+
+
+  function applyLang(lang) {
+    curLang = lang === "en" ? "en" : "ru";
+    localStorage.setItem("imvu_lang", curLang);
+    document.documentElement.lang = curLang;
+
+    document.querySelectorAll(".lang-btn").forEach(b => b.classList.toggle("active", b.dataset.lang === curLang));
+    if ($("lang-toggle-btn")) $("lang-toggle-btn").textContent = curLang.toUpperCase();
+    if ($("lock-btn")) $("lock-btn").title = tr("lock_title");
+    if ($("admin-title")) $("admin-title").textContent = tr("admin_title");
+    if ($("admin-hint")) $("admin-hint").textContent = tr("admin_hint");
+    if ($("admin-label")) $("admin-label").placeholder = tr("admin_label_ph");
+    if ($("admin-create-btn")) $("admin-create-btn").textContent = tr("admin_create");
+
+
+    // Экран ключа
+    $("gate-title").textContent = tr("gate_title");
+    $("gate-hint").textContent = tr("gate_hint");
+    $("gate-submit").textContent = tr("gate_btn");
+
+    // Верхняя панель и 3D-экран
+    $("burger-btn").title = tr("menu");
+    $("focus-btn").title = tr("focus");
+    $("seats-btn").title = tr("seats");
+    $("edit-btn").title = tr("edit");
+    $("fs-btn").title = tr("fs");
+    $("stop3d-btn").title = tr("stop3d");
+    $("lbl-scale").textContent = tr("scale");
+    $("lbl-sound").textContent = tr("sound");
+    $("start3d-btn").textContent = tr("start3d");
+
+    // Вкладки меню
+    const tabMap = {
+      people: "tab_people", worn: "tab_worn", triggers: "tab_triggers",
+      imvu: "tab_imvu", inv: "tab_inv", mine: "tab_mine", room: "tab_room",
+    };
+    document.querySelectorAll(".d-tab").forEach(b => {
+      const k = tabMap[b.dataset.pane];
+      if (k) b.textContent = tr(k);
+    });
+
+    // Поля и подписи вкладок
+    $("npc-name").placeholder = tr("npc_ph");
+    if ($("lbl-people-hint")) $("lbl-people-hint").textContent = tr("people_hint");
+    $("trig-filter").placeholder = tr("trig_ph");
+    $("imvu-reload-btn").textContent = tr("imvu_reload");
+    $("inv-search").placeholder = tr("inv_ph");
+    const invOptMap = { all: "inv_all", avatar: "inv_avatar", male: "inv_male", female: "inv_female", furniture: "inv_furniture", room: "inv_room" };
+    [...$("inv-filter").options].forEach(o => { if (invOptMap[o.value]) o.textContent = tr(invOptMap[o.value]); });
+
+    $("mine-name").placeholder = tr("mine_name_ph");
+    $("mine-pids").placeholder = tr("mine_pids_ph");
+    const mgMap = { auto: "base_cur", male: "base_m", female: "base_f" };
+    [...$("mine-gender").options].forEach(o => { if (mgMap[o.value]) o.textContent = tr(mgMap[o.value]); });
+    const mkMap = { auto: "kind_auto", avatar: "kind_av", furniture: "kind_furn", room: "kind_room" };
+    [...$("mine-kind").options].forEach(o => { if (mkMap[o.value]) o.textContent = tr(mkMap[o.value]); });
+    $("mine-apply-btn").textContent = tr("apply");
+    $("mine-save-btn").textContent = tr("save");
+    $("mine-reset-btn").textContent = tr("reset_btn");
+
+    if ($("lbl-manual-room")) $("lbl-manual-room").textContent = tr("manual_room");
+    $("room-input").placeholder = tr("room_ph");
+    $("enter-btn").textContent = tr("enter");
+    $("leave-btn").textContent = tr("leave");
+    const rtabMap = { public: "rtab_pub", my: "rtab_my", recent: "rtab_rec", fav: "rtab_fav" };
+    document.querySelectorAll(".r-tab").forEach(b => {
+      const k = rtabMap[b.dataset.rtab];
+      if (k) b.textContent = tr(k);
+    });
+    const allLangOpt = $("rooms-lang").querySelector('option[value=""]');
+    if (allLangOpt) allLangOpt.textContent = tr("lang_all");
+    $("rooms-q").placeholder = roomTab === "public" ? tr("rooms_q_pub") : tr("rooms_q_filt");
+    $("rooms-more-btn").textContent = tr("load_more");
+    const authSum = document.querySelector("#auth-details summary");
+    if (authSum) authSum.textContent = tr("imvu_acc");
+    $("login-user").placeholder = tr("login_u");
+    $("login-pass").placeholder = tr("login_p");
+    $("login-2fa").placeholder = tr("login_2fa");
+    $("login-btn").textContent = tr("login_btn");
+    $("chat-input").placeholder = tr("chat_ph");
+
+    if (!lastInfoKey) {
+      $("worn-status").textContent = tr("worn_default");
+      $("trig-status").textContent = tr("trig_hint");
+    }
+    if (!imvuOutfits.length) $("imvu-status").textContent = tr("imvu_hint");
+    if (!invItems.length) $("inv-status").textContent = tr("inv_hint");
+    $("mine-status").textContent = tr("mine_hint");
+    if (!roomsList.length) $("rooms-status").textContent = tr("rooms_hint");
+
+    document.querySelectorAll("#chat-feed span[data-raw-text]").forEach(el => {
+      el.textContent = translateChatText(el.dataset.kind, el.dataset.rawText);
+    });
+    if ($("auth-status")?.dataset.rawAuth) {
+      $("auth-status").textContent = translateAuthText($("auth-status").dataset.rawAuth);
+    }
+    if (appInitialized) {
+      updateTargetBadge();
+      applyState(connected, roomId);
+      renderPeople();
+      viewer3D.rebuildFurniSelect();
+      if (lastInfoKey) { renderWornItems(); renderTriggers(); }
+      if (invItems.length) renderInventory();
+      if (roomsList.length) renderRooms();
+    } else {
+      viewer3D.updateUI();
+    }
+  }
+
+  function showGate(msg = "") {
+    if (eventSource) { try { eventSource.close(); } catch {} eventSource = null; }
+    if (viewer3D.running) viewer3D.stop();
+    setAdminMode(false);
+    toggleDrawer(false);
+    $("gate-err").textContent = msg;
+    $("gate-overlay").classList.remove("hidden");
+    setTimeout(() => $("gate-key").focus(), 50);
+  }
+
+  async function submitGateKey() {
+    const key = ($("gate-key").value || "").trim().toUpperCase();
+    if (!key) { $("gate-err").textContent = tr("gate_empty"); return; }
+    $("gate-submit").disabled = true;
+    $("gate-err").textContent = "";
+    try {
+      const r = await fetch("/api/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key }),
+      });
+      const data = await r.json();
+      if (!r.ok || !data.ok) {
+        $("gate-err").textContent = tr("gate_bad");
+        $("gate-key").select();
+        return;
+      }
+      $("gate-key").value = "";
+      setAdminMode(!!data.is_admin);
+      $("gate-overlay").classList.add("hidden");
+      await init();
+    } catch {
+      $("gate-err").textContent = tr("gate_err_net");
+    } finally {
+      $("gate-submit").disabled = false;
+    }
+  }
+
+  document.querySelectorAll(".lang-btn").forEach(btn => {
+    btn.addEventListener("click", () => applyLang(btn.dataset.lang));
+  });
+  $("lang-toggle-btn").addEventListener("click", () => applyLang(curLang === "ru" ? "en" : "ru"));
+  $("lock-btn").addEventListener("click", async () => {
+    try { await fetch("/api/lock", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch {}
+    showGate("");
+  });
+
+  function setAdminMode(flag) {
+    isAdmin = !!flag;
+    if ($("admin-btn")) $("admin-btn").style.display = isAdmin ? "inline-flex" : "none";
+    if (!isAdmin && $("admin-modal")) $("admin-modal").classList.remove("open");
+  }
+
+  async function loadAdminKeys() {
+    if (!isAdmin) return;
+    $("admin-status").textContent = "";
+    try {
+      const r = await fetch("/api/admin/keys", { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      const list = data.keys || [];
+      const box = $("admin-list");
+      box.innerHTML = "";
+      if (!list.length) {
+        box.innerHTML = `<div class="hint">${tr("admin_empty")}</div>`;
+        return;
+      }
+      for (const k of list) {
+        const card = document.createElement("div");
+        card.className = "item-card";
+        const info = document.createElement("div");
+        info.className = "item-info";
+        const t = document.createElement("div");
+        t.className = "item-title";
+        t.innerHTML = `<span class="key-code">${k.key}</span>${k.label ? " — " + k.label.replace(/</g, "&lt;") : ""}`;
+        const s = document.createElement("div");
+        s.className = "item-sub";
+        const stTxt = k.connected ? tr("admin_online", k.room_id) : tr("admin_offline");
+        s.textContent = `${stTxt}${k.imvu_uid ? " • IMVU:" + k.imvu_uid : ""}`;
+        info.appendChild(t);
+        info.appendChild(s);
+        card.appendChild(info);
+
+        const cpBtn = document.createElement("button");
+        cpBtn.className = "btn sm";
+        cpBtn.textContent = "📋";
+        cpBtn.addEventListener("click", () => {
+          navigator.clipboard?.writeText(k.key).catch(() => {});
+          $("admin-status").textContent = tr("admin_copied", k.key);
+        });
+        card.appendChild(cpBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn sm danger";
+        delBtn.textContent = "✕";
+        delBtn.addEventListener("click", async () => {
+          const res = await apiPost("/api/admin/keys", { op: "delete", key: k.key });
+          if (res.ok) {
+            $("admin-status").textContent = tr("admin_deleted");
+            loadAdminKeys();
+          }
+        });
+        card.appendChild(delBtn);
+        box.appendChild(card);
+      }
+    } catch {}
+  }
+
+  $("admin-btn").addEventListener("click", () => {
+    toggleDrawer(false);
+    $("admin-modal").classList.add("open");
+    loadAdminKeys();
+  });
+  $("admin-close").addEventListener("click", () => $("admin-modal").classList.remove("open"));
+  $("admin-modal").addEventListener("click", e => { if (e.target === $("admin-modal")) $("admin-modal").classList.remove("open"); });
+  $("admin-create-btn").addEventListener("click", async () => {
+    const label = ($("admin-label").value || "").trim();
+    const res = await apiPost("/api/admin/keys", { op: "create", label });
+    if (res.ok && res.key) {
+      $("admin-label").value = "";
+      navigator.clipboard?.writeText(res.key).catch(() => {});
+      $("admin-status").textContent = tr("admin_created", res.key);
+      loadAdminKeys();
+    }
+  });
+
+  $("gate-submit").addEventListener("click", submitGateKey);
+  $("gate-key").addEventListener("keydown", e => { if (e.key === "Enter") submitGateKey(); });
+
+  async function boot() {
+    applyLang(curLang);
+    try {
+      const r = await fetch("/api/gate_status", { cache: "no-store" });
+      const data = await r.json();
+      if (data.authorized) {
+        setAdminMode(!!data.is_admin);
+        $("gate-overlay").classList.add("hidden");
+        await init();
+      } else {
+        showGate("");
+      }
+    } catch {
+      showGate(tr("gate_err_net"));
+    }
+  }
+
   async function init() {
-    const st = await (await fetch("/api/state", { cache: "no-store" })).json();
+    const r = await fetch("/api/state", { cache: "no-store" });
+    if (r.status === 401) { showGate(""); return; }
+    const st = await r.json();
+    appInitialized = true;
     myUid = st.user_id || "";
     if (!controlledUid) controlledUid = myUid;
     if (st.last_room) $("room-input").value = st.last_room;
-    $("auth-status").textContent = st.auth_status || "";
+    setAuthStatusText(st.auth_status || "");
+    if (!myUid && $("auth-details")) $("auth-details").open = true;
     localOutfits = st.local_outfits || [];
     renderLocalOutfits();
     participants = st.participants || {};
@@ -3184,12 +4518,14 @@ WEB_HTML = r"""<!DOCTYPE html>
     (st.chat_history || []).forEach(appendChat);
     applyState(!!st.connected, st.room_id);
 
+    if (eventSource) { try { eventSource.close(); } catch {} }
     const es = new EventSource("/api/events");
+    eventSource = es;
     es.addEventListener("chat", e => appendChat(JSON.parse(e.data)));
     es.addEventListener("state", e => { const d = JSON.parse(e.data); applyState(!!d.connected, d.room_id); });
     es.addEventListener("auth", e => {
       const d = JSON.parse(e.data);
-      $("auth-status").textContent = d.message || "";
+      setAuthStatusText(d.message || "");
       if (d.user_id) { myUid = d.user_id; if (!controlledUid) controlledUid = myUid; }
     });
     es.addEventListener("part_clear", () => {
@@ -3205,6 +4541,11 @@ WEB_HTML = r"""<!DOCTYPE html>
     });
     es.addEventListener("part_upsert", e => {
       const p = JSON.parse(e.data);
+      const prev = participants[p.uid];
+      if (prev && String(prev.seat_furni_id || "").startsWith("loc-f-")) {
+        p.seat_furni_id = prev.seat_furni_id;
+        p.seat_number = prev.seat_number;
+      }
       participants[p.uid] = p;
       if (!controlledUid && p.uid === myUid) controlledUid = myUid;
       renderPeople(); updateTargetBadge();
@@ -3228,6 +4569,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     es.addEventListener("part_seat", e => {
       const d = JSON.parse(e.data);
       if (participants[d.uid]) {
+        if (String(participants[d.uid].seat_furni_id || "").startsWith("loc-f-")) return;
         participants[d.uid].seat_furni_id = d.seat_furni_id;
         participants[d.uid].seat_number = d.seat_number;
         if (!(viewer3D._spawnTimer && d.uid === myUid)) {
@@ -3240,10 +4582,14 @@ WEB_HTML = r"""<!DOCTYPE html>
       const d = JSON.parse(e.data);
       viewer3D.playTrigger(d.uid, d.trigger);
     });
+    es.addEventListener("room_sync", e => {
+      const d = JSON.parse(e.data);
+      viewer3D.handleRemoteSync(d.delta);
+    });
   }
 
   window.addEventListener("beforeunload", () => viewer3D.stop());
-  init();
+  boot();
 })();
 </script>
 </body>
@@ -3256,9 +4602,327 @@ class ReusableServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+class UserSession:
+    def __init__(self, owner_id: str, is_admin: bool):
+        self.owner_id = owner_id
+        self.is_admin = is_admin
+        if is_admin:
+            self.config_path = CONFIG_PATH
+            self.outfits_path = OUTFITS_PATH
+            self.inv_cache_path = INVENTORY_CACHE_PATH
+        else:
+            udir = USERS_DIR / owner_id
+            udir.mkdir(parents=True, exist_ok=True)
+            self.config_path = udir / "config.json"
+            self.outfits_path = udir / "outfits.json"
+            self.inv_cache_path = udir / "inventory_cache.json"
+        self.state = AppState(config_path=self.config_path, outfits_path=self.outfits_path)
+        self.client = ImvuClient(self.state, config_path=self.config_path, inv_cache_path=self.inv_cache_path)
+
+
+class RoomSyncHub:
+    """Общее состояние и живая рассылка 3D-изменений между пользователями в одной комнате."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._rooms: dict[str, dict] = {}
+
+    def _get_room(self, room_id: str) -> dict:
+        rid = str(room_id or "").strip()
+        rec = self._rooms.get(rid)
+        if rec is None:
+            rec = {
+                "room_shell": None,
+                "furni_added": {},
+                "furni_removed": set(),
+                "furni_modified": {},
+                "avatar_looks": {},
+                "subs": set(),  # (session_id, Queue)
+            }
+            self._rooms[rid] = rec
+        return rec
+
+    def subscribe(self, room_id: str, session_id: str) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=200)
+        rid = str(room_id or "").strip()
+        if not rid:
+            return q
+        with self._lock:
+            rec = self._get_room(rid)
+            rec["subs"].add((session_id, q))
+        return q
+
+    def unsubscribe(self, room_id: str, session_id: str, q: queue.Queue):
+        rid = str(room_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            rec = self._rooms.get(rid)
+            if not rec:
+                return
+            rec["subs"].discard((session_id, q))
+            if not rec["subs"] and not rec["furni_added"] and not rec["furni_modified"] and not rec["avatar_looks"] and rec["room_shell"] is None:
+                self._rooms.pop(rid, None)
+
+    def snapshot(self, room_id: str) -> dict:
+        rid = str(room_id or "").strip()
+        if not rid:
+            return {"ok": True, "room_id": "", "deltas": []}
+        with self._lock:
+            rec = self._rooms.get(rid)
+            if not rec:
+                return {
+                    "ok": True,
+                    "room_id": rid,
+                    "room_shell": None,
+                    "furni_added": [],
+                    "furni_removed": [],
+                    "furni_modified": {},
+                    "avatar_looks": {},
+                }
+            return {
+                "ok": True,
+                "room_id": rid,
+                "room_shell": dict(rec["room_shell"]) if rec["room_shell"] else None,
+                "furni_added": list(rec["furni_added"].values()),
+                "furni_removed": list(rec["furni_removed"]),
+                "furni_modified": {k: dict(v) for k, v in rec["furni_modified"].items()},
+                "avatar_looks": {k: dict(v) for k, v in rec["avatar_looks"].items()},
+            }
+
+    def publish(self, room_id: str, sender_session_id: str, delta: dict) -> dict:
+        rid = str(room_id or "").strip()
+        if not rid or not isinstance(delta, dict):
+            return {"ok": False, "error": "No room"}
+        kind = str(delta.get("kind") or "")
+        subs_copy = []
+        with self._lock:
+            rec = self._get_room(rid)
+            if kind == "room_shell":
+                rec["room_shell"] = {
+                    "asset_url": str(delta.get("asset_url") or ""),
+                    "name": str(delta.get("name") or ""),
+                }
+                rec["furni_added"].clear()
+                rec["furni_removed"].clear()
+                rec["furni_modified"].clear()
+            elif kind == "room_shell_reset":
+                rec["room_shell"] = None
+                rec["furni_added"].clear()
+                rec["furni_removed"].clear()
+                rec["furni_modified"].clear()
+            elif kind == "furni_add":
+                prod = delta.get("prod") or {}
+                fid = str(delta.get("fid") or prod.get("fid") or "")
+                if fid:
+                    entry = {
+                        "fid": fid,
+                        "pid": str(prod.get("pid") or ""),
+                        "name": str(prod.get("name") or fid),
+                        "asset_url": str(prod.get("asset_url") or ""),
+                        "category_id": _safe_int(prod.get("category_id", 0), 0),
+                        "node": str(delta.get("node") or "furniture.Floor.01"),
+                    }
+                    rec["furni_added"][fid] = entry
+                    rec["furni_removed"].discard(fid)
+            elif kind == "furni_remove":
+                fid = str(delta.get("fid") or "")
+                if fid:
+                    rec["furni_added"].pop(fid, None)
+                    rec["furni_modified"].pop(fid, None)
+                    rec["furni_removed"].add(fid)
+            elif kind == "furni_clear_local":
+                for fid in (delta.get("fids") or []):
+                    sfid = str(fid)
+                    rec["furni_added"].pop(sfid, None)
+                    rec["furni_modified"].pop(sfid, None)
+            elif kind == "furni_modify":
+                fid = str(delta.get("fid") or "")
+                tr = delta.get("transform") or {}
+                if fid and isinstance(tr, dict):
+                    rec["furni_modified"][fid] = {
+                        "x": _safe_float(tr.get("x", 0.0)),
+                        "y": _safe_float(tr.get("y", 0.0)),
+                        "z": _safe_float(tr.get("z", 0.0)),
+                        "yaw": _safe_float(tr.get("yaw", 0.0)),
+                        "pitch": _safe_float(tr.get("pitch", 0.0)),
+                        "roll": _safe_float(tr.get("roll", 0.0)),
+                        "scale": _safe_float(tr.get("scale", 1.0), 1.0),
+                        "pFid": str(tr.get("pFid") or ""),
+                        "pFan": str(tr.get("pFan") or "furniture.Floor.01"),
+                    }
+            elif kind == "avatar_look":
+                uid = str(delta.get("uid") or "")
+                if uid:
+                    rec["avatar_looks"][uid] = {
+                        "asset_url": str(delta.get("asset_url") or ""),
+                        "pids": [str(x) for x in (delta.get("pids") or []) if str(x).strip()],
+                    }
+            elif kind == "avatar_look_reset":
+                uid = str(delta.get("uid") or "")
+                if uid:
+                    rec["avatar_looks"].pop(uid, None)
+            subs_copy = [(sid, q) for sid, q in rec["subs"] if sid != sender_session_id]
+
+        payload = {"sender": sender_session_id, "delta": delta}
+        for _, q in subs_copy:
+            try:
+                q.put_nowait(("room_sync", payload))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(("room_sync", payload))
+                except Exception:
+                    pass
+        return {"ok": True}
+
+
+class SessionManager:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.admin_key = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(10))
+        self.user_keys: dict[str, dict] = self._load_keys()
+        self.tokens: dict[str, str] = {}
+        self.sessions: dict[str, UserSession] = {}
+
+    def _load_keys(self) -> dict[str, dict]:
+        if not KEYS_PATH.is_file():
+            return {}
+        try:
+            raw = json.loads(KEYS_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save_keys(self):
+        try:
+            tmp = KEYS_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.user_keys, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(KEYS_PATH)
+        except Exception:
+            pass
+
+    def _get_or_create_session(self, owner_id: str, is_admin: bool) -> UserSession:
+        with self._lock:
+            sess = self.sessions.get(owner_id)
+            if sess is None:
+                sess = UserSession(owner_id, is_admin)
+                self.sessions[owner_id] = sess
+            return sess
+
+    def unlock(self, key_try: str) -> tuple[str | None, bool]:
+        k = (key_try or "").strip().upper()
+        if not k:
+            return None, False
+        with self._lock:
+            if secrets.compare_digest(k, self.admin_key):
+                owner_id, is_admin = "admin", True
+            elif k in self.user_keys:
+                owner_id, is_admin = str(self.user_keys[k]["id"]), False
+            else:
+                return None, False
+            tok = secrets.token_hex(24)
+            self.tokens[tok] = owner_id
+        self._get_or_create_session(owner_id, is_admin)
+        return tok, is_admin
+
+    def revoke_token(self, cookie_hdr: str):
+        tok = self._extract_token(cookie_hdr)
+        if tok:
+            with self._lock:
+                self.tokens.pop(tok, None)
+
+    def _extract_token(self, cookie_hdr: str) -> str:
+        for part in (cookie_hdr or "").split(";"):
+            k, sep, v = part.strip().partition("=")
+            if sep and k == "imvu_bot_auth":
+                return v.strip()
+        return ""
+
+    def get_session(self, cookie_hdr: str) -> UserSession | None:
+        tok = self._extract_token(cookie_hdr)
+        if not tok:
+            return None
+        with self._lock:
+            owner_id = self.tokens.get(tok)
+            if not owner_id:
+                return None
+            if owner_id != "admin":
+                still_valid = any(str(v.get("id")) == owner_id for v in self.user_keys.values())
+                if not still_valid:
+                    self.tokens.pop(tok, None)
+                    return None
+            sess = self.sessions.get(owner_id)
+        if sess is None:
+            sess = self._get_or_create_session(owner_id, owner_id == "admin")
+        return sess
+
+    def create_user_key(self, label: str = "") -> str:
+        with self._lock:
+            while True:
+                k = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(10))
+                if k != self.admin_key and k not in self.user_keys:
+                    break
+            uid_slug = "u_" + secrets.token_hex(6)
+            self.user_keys[k] = {
+                "id": uid_slug,
+                "label": (label or "").strip()[:40],
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            }
+            self._save_keys()
+            return k
+
+    def delete_user_key(self, key: str) -> bool:
+        k = (key or "").strip().upper()
+        sess_to_stop = None
+        with self._lock:
+            rec = self.user_keys.pop(k, None)
+            if not rec:
+                return False
+            owner_id = str(rec["id"])
+            for tok in [t for t, oid in self.tokens.items() if oid == owner_id]:
+                self.tokens.pop(tok, None)
+            sess_to_stop = self.sessions.pop(owner_id, None)
+            self._save_keys()
+        if sess_to_stop:
+            try:
+                sess_to_stop.client.leave_room()
+            except Exception:
+                pass
+        return True
+
+    def list_user_keys(self) -> list[dict]:
+        out = []
+        with self._lock:
+            for k, rec in self.user_keys.items():
+                oid = str(rec["id"])
+                sess = self.sessions.get(oid)
+                out.append({
+                    "key": k,
+                    "id": oid,
+                    "label": rec.get("label", ""),
+                    "created_at": rec.get("created_at", ""),
+                    "connected": bool(sess and sess.state.connected),
+                    "room_id": sess.state.room_id if sess else "",
+                    "imvu_uid": sess.state.user_id if sess else "",
+                })
+        return out
+
+    def shutdown_all(self):
+        with self._lock:
+            all_sess = list(self.sessions.values())
+        for s in all_sess:
+            try:
+                s.client.leave_room()
+            except Exception:
+                pass
+
+
 def run_server(port: int = DEFAULT_PORT):
-    state = AppState()
-    client = ImvuClient(state)
+    mgr = SessionManager()
+    room_hub = RoomSyncHub()
     proxy = AssetProxyCache()
 
     class Handler(BaseHTTPRequestHandler):
@@ -3290,23 +4954,50 @@ def run_server(port: int = DEFAULT_PORT):
             raw = self.rfile.read(n) if n > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
+        def _session(self) -> UserSession | None:
+            return mgr.get_session(self.headers.get("Cookie", ""))
+
         def do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path
             if path in ("/", "/index.html"):
                 self._send(200, "text/html; charset=utf-8", WEB_HTML.encode("utf-8"))
+                return
+            if path == "/api/gate_status":
+                sess = self._session()
+                self._send_json({"authorized": sess is not None, "is_admin": bool(sess and sess.is_admin)})
+                return
+
+            sess = self._session()
+            if sess is None:
+                self._send_json({"ok": False, "error": "Unauthorized"}, 401)
+                return
+
+            if path == "/api/admin/keys":
+                if not sess.is_admin:
+                    self._send_json({"ok": False, "error": "Forbidden"}, 403)
+                    return
+                self._send_json({"ok": True, "keys": mgr.list_user_keys()})
             elif path == "/api/state":
-                self._send_json(state.snapshot())
+                self._send_json(sess.state.snapshot())
             elif path == "/api/scene3d":
-                self._send_json(client.fetch_scene3d_sync())
+                self._send_json(sess.client.fetch_scene3d_sync())
             elif path == "/api/imvu_outfits":
-                self._send_json(client.fetch_imvu_outfits_sync())
+                self._send_json(sess.client.fetch_imvu_outfits_sync())
+            elif path == "/api/room_sync":
+                rid = sess.state.room_id or (parse_qs(parsed.query).get("room_id") or [""])[0]
+                self._send_json(room_hub.snapshot(rid))
+            elif path == "/api/rooms":
+                qs = parse_qs(parsed.query)
+                tab = (qs.get("tab") or ["public"])[0]
+                q = (qs.get("q") or [""])[0]
+                lang = (qs.get("lang") or [""])[0]
+                nxt = (qs.get("next") or [""])[0]
+                self._send_json(sess.client.fetch_rooms_sync(tab=tab, query=q, lang=lang, next_url=nxt))
             elif path == "/api/inventory":
                 qs = parse_qs(parsed.query)
-                start = _safe_int((qs.get("start") or ["0"])[0], 0)
-                limit = _safe_int((qs.get("limit") or ["50"])[0], 50)
-                next_u = (qs.get("next") or [""])[0]
-                self._send_json(client.fetch_inventory_sync(start_index=start, limit=limit, next_url=next_u))
+                force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(sess.client.fetch_inventory_sync(force=force))
             elif path.startswith("/engine/"):
                 code, mime, body = proxy.get_engine_file(path[len("/engine/"):])
                 self._send(code, mime, body, cc="public, max-age=86400" if code == 200 else "no-store")
@@ -3315,7 +5006,7 @@ def run_server(port: int = DEFAULT_PORT):
                 target = (qs.get("url") or [""])[0]
                 acc = self.headers.get("X-Proxy-Accept") or self.headers.get("Accept", "")
                 extra = {k: self.headers[k] for k in ("X-Mesh-Quality-Hint", "X-Imvu-Application") if self.headers.get(k)}
-                code, hdrs, body = proxy.proxy_get(target, acc, extra)
+                code, hdrs, body = proxy.proxy_get(target, acc, extra, config=sess.client.config)
                 self._send(code, hdrs.get("Content-Type", "application/octet-stream"), body, extra=hdrs)
             elif path == "/api/events":
                 try:
@@ -3326,16 +5017,33 @@ def run_server(port: int = DEFAULT_PORT):
                     self.end_headers()
                 except OSError:
                     return
-                q = state.subscribe()
+                q = sess.state.subscribe()
+                sub_room = sess.state.room_id
+                rq = room_hub.subscribe(sub_room, sess.owner_id) if sub_room else None
                 try:
                     self.wfile.write(b": ok\n\n")
                     self.wfile.flush()
                     while True:
+                        if sess.state.room_id != sub_room:
+                            if rq is not None:
+                                room_hub.unsubscribe(sub_room, sess.owner_id, rq)
+                                rq = None
+                            sub_room = sess.state.room_id
+                            if sub_room:
+                                rq = room_hub.subscribe(sub_room, sess.owner_id)
+                        item = None
                         try:
-                            item = q.get(timeout=15)
+                            item = q.get(timeout=0.4)
                         except queue.Empty:
-                            self.wfile.write(b": ping\n\n")
-                            self.wfile.flush()
+                            if rq is not None:
+                                try:
+                                    item = rq.get_nowait()
+                                except queue.Empty:
+                                    item = None
+                        if item is None:
+                            if time.monotonic() % 15 < 0.4:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
                             continue
                         if item is None:
                             break
@@ -3345,7 +5053,9 @@ def run_server(port: int = DEFAULT_PORT):
                 except OSError:
                     pass
                 finally:
-                    state.unsubscribe(q)
+                    if rq is not None:
+                        room_hub.unsubscribe(sub_room, sess.owner_id, rq)
+                    sess.state.unsubscribe(q)
             else:
                 self._send(404, "text/plain", b"Not Found")
 
@@ -3357,20 +5067,64 @@ def run_server(port: int = DEFAULT_PORT):
                 self._send_json({"ok": False, "error": str(e)}, 400)
                 return
 
+            if path == "/api/unlock":
+                tok, is_admin = mgr.unlock(str(data.get("key", "")))
+                if tok:
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        json.dumps({"ok": True, "is_admin": is_admin}).encode("utf-8"),
+                        extra={"Set-Cookie": f"imvu_bot_auth={tok}; Path=/; HttpOnly; SameSite=Lax"},
+                    )
+                else:
+                    time.sleep(0.4)
+                    self._send_json({"ok": False, "error": "Invalid key"}, 403)
+                return
+
+            if path == "/api/lock":
+                mgr.revoke_token(self.headers.get("Cookie", ""))
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    json.dumps({"ok": True}).encode("utf-8"),
+                    extra={"Set-Cookie": "imvu_bot_auth=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"},
+                )
+                return
+
+            sess = self._session()
+            if sess is None:
+                self._send_json({"ok": False, "error": "Unauthorized"}, 401)
+                return
+
+            if path == "/api/admin/keys":
+                if not sess.is_admin:
+                    self._send_json({"ok": False, "error": "Forbidden"}, 403)
+                    return
+                op = data.get("op")
+                if op == "create":
+                    k = mgr.create_user_key(str(data.get("label", "")))
+                    self._send_json({"ok": True, "key": k})
+                elif op == "delete":
+                    ok = mgr.delete_user_key(str(data.get("key", "")))
+                    self._send_json({"ok": ok})
+                else:
+                    self._send_json({"ok": False, "error": "Unknown op"}, 400)
+                return
+
             if path == "/api/action":
                 act = data.get("action")
                 if act == "enter_room":
-                    client.enter_room(str(data.get("room", "")))
+                    sess.client.enter_room(str(data.get("room", "")))
                 elif act == "leave_room":
-                    client.leave_room()
+                    sess.client.leave_room()
                 elif act == "send_chat":
-                    client.send_chat(str(data.get("text", "")))
+                    sess.client.send_chat(str(data.get("text", "")))
                 elif act == "send_trigger":
-                    client.send_trigger(str(data.get("trigger", "")))
+                    sess.client.send_trigger(str(data.get("trigger", "")))
                 elif act == "broadcast_outfit":
-                    client.broadcast_outfit(data.get("pids") or [])
+                    sess.client.broadcast_outfit(data.get("pids") or [])
                 elif act == "change_seat":
-                    client.change_seat_async(str(data.get("seat_furni_id", "0")), _safe_int(data.get("seat_number", 1), 1))
+                    sess.client.change_seat_async(str(data.get("seat_furni_id", "0")), _safe_int(data.get("seat_number", 1), 1))
                 elif act == "login":
                     def _login():
                         kind, msg, cfg = sync_login(
@@ -3380,17 +5134,21 @@ def run_server(port: int = DEFAULT_PORT):
                         )
                         uid = None
                         if cfg:
-                            save_config(cfg)
-                            client.config = cfg
+                            save_config(cfg, sess.config_path)
+                            sess.client.config = cfg
                             uid = str(cfg["user_id"])
-                        state.set_auth(kind, msg, uid)
+                        sess.state.set_auth(kind, msg, uid)
                     threading.Thread(target=_login, daemon=True).start()
                 self._send_json({"ok": True})
 
+            elif path == "/api/room_sync":
+                rid = sess.state.room_id or str(data.get("room_id") or "")
+                delta = data.get("delta") if isinstance(data.get("delta"), dict) else data
+                self._send_json(room_hub.publish(rid, sess.owner_id, delta))
             elif path == "/api/tryon":
                 add_pids = parse_product_ids(" ".join(str(x) for x in (data.get("add") or [])))
                 rem_pids = parse_product_ids(" ".join(str(x) for x in (data.get("remove") or [])))
-                res = client.try_on_sync(
+                res = sess.client.try_on_sync(
                     add_pids,
                     gender=str(data.get("gender", "auto")),
                     target_uid=str(data.get("uid", "")),
@@ -3401,7 +5159,7 @@ def run_server(port: int = DEFAULT_PORT):
                 self._send_json(res)
 
             elif path == "/api/avatar_info":
-                self._send_json(client.fetch_avatar_info_sync(
+                self._send_json(sess.client.fetch_avatar_info_sync(
                     str(data.get("asset_url", "")),
                     proxy,
                     uid=str(data.get("uid", "")),
@@ -3409,10 +5167,10 @@ def run_server(port: int = DEFAULT_PORT):
                 ))
 
             elif path == "/api/product3d":
-                self._send_json(client.fetch_product_3d_sync(str(data.get("pid", ""))))
+                self._send_json(sess.client.fetch_product_3d_sync(str(data.get("pid", ""))))
 
             elif path == "/api/local_outfits":
-                items = load_local_outfits()
+                items = load_local_outfits(sess.outfits_path)
                 op = data.get("op")
                 if op == "add":
                     items.insert(0, {
@@ -3422,19 +5180,20 @@ def run_server(port: int = DEFAULT_PORT):
                         "gender": str(data.get("gender", "auto")),
                         "kind": str(data.get("kind", "auto")),
                     })
-                    save_local_outfits(items)
+                    save_local_outfits(items, sess.outfits_path)
                 elif op == "delete":
                     items = [x for x in items if x.get("id") != data.get("id")]
-                    save_local_outfits(items)
+                    save_local_outfits(items, sess.outfits_path)
                 self._send_json({"ok": True, "items": items})
             else:
                 self._send(404, "text/plain", b"Not Found")
 
     srv = ReusableServer(("0.0.0.0", port), Handler)
     local_ip = get_local_ip()
-    print("IMVU 3D Web запущен:")
+    print("IMVU 3D Server запущен:")
     print(f"  ПК:      http://127.0.0.1:{port}")
     print(f"  Телефон: http://{local_ip}:{port}")
+    print(f"  Ключ админа (Admin Key): {mgr.admin_key}")
     try:
         webbrowser.open(f"http://127.0.0.1:{port}")
     except Exception:
@@ -3442,7 +5201,7 @@ def run_server(port: int = DEFAULT_PORT):
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        client.leave_room()
+        mgr.shutdown_all()
         srv.shutdown()
 
 
