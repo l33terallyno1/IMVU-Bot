@@ -3406,6 +3406,9 @@ WEB_HTML = r"""<!DOCTYPE html>
             if (controlledUid === myUid && !isLocal) {
               apiPost("/api/action", { action: "change_seat", seat_furni_id: fid, seat_number: num });
             }
+            if (isLocal || controlledUid !== myUid) {
+              this.syncDelta({ kind: "seat_change", uid: controlledUid, seat_furni_id: fid, seat_number: num });
+            }
           },
           changedPreviewAvatarSeat: () => {},
           avatarSelected: () => {},
@@ -3467,8 +3470,6 @@ WEB_HTML = r"""<!DOCTYPE html>
 
       clearTimeout(this._progTimer); this._progTimer = null;
       clearTimeout(this._progHardTimer); this._progHardTimer = null;
-      this._stopEditorSync(false);
-      clearTimeout(this._progHardTimer); this._progHardTimer = null;
       this._ncErrLogged = 0;
       let progDone = false;
       const finishProg = () => {
@@ -3510,13 +3511,13 @@ WEB_HTML = r"""<!DOCTYPE html>
         try {
           this.applyRoomSyncSnapshot(snap);
         } catch (err) {
-          appendChat({ ts: "--:--", kind: "error", text: "Sync err: " + (err?.message || err) }
-        if (this._queuedRemoteDeltas && this._queuedRemoteDeltas.length) {
+          appendChat({ ts: "--:--", kind: "error", text: "Sync err: " + (err?.message || err) });
+        }
+        if (this.sceneEstablished && this._queuedRemoteDeltas && this._queuedRemoteDeltas.length) {
           const qd = this._queuedRemoteDeltas.splice(0);
           for (const d of qd) { try { this.handleRemoteSync(d); } catch {} }
         }
-        if (this.editMode) this._captureEditorBaseline(););
-        }
+        if (this.sceneEstablished && this.editMode) this._captureEditorBaseline();
         if (!this._progTimer) this._progTimer = setTimeout(finishProg, 1500);
       };
 
@@ -4368,6 +4369,8 @@ WEB_HTML = r"""<!DOCTYPE html>
     stop() {
       clearTimeout(this._spawnTimer); this._spawnTimer = null;
       clearTimeout(this._progTimer); this._progTimer = null;
+      clearTimeout(this._progHardTimer); this._progHardTimer = null;
+      this._stopEditorSync(false);
       this.starting = false; this.running = false; this.sceneEstablished = false;
       this.editMode = false; this.selectedFid = "";
       $("edit-btn").classList.remove("active");
@@ -5046,7 +5049,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     // Вкладки меню
     const tabMap = {
       people: "tab_people", worn: "tab_worn", triggers: "tab_triggers",
-      imvu: "tab_imvu", inv: "tab_inv", mine: "tab_mine", room: "tab_room",
+      imvu: "tab_imvu", inv: "tab_inv", mine: "tab_mine", friends: "tab_friends", room: "tab_room",
     };
     document.querySelectorAll(".d-tab").forEach(b => {
       const k = tabMap[b.dataset.pane];
