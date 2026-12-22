@@ -1289,8 +1289,7 @@ class ImvuClient:
             for tag, req_h in hdr_order:
                 asset_url, extracted, code = _fetch_look(clean_url, req_h)
                 if asset_url:
-                    if tag == "donor":
-                        print(f"[try_on /look/] OK via AP donor ({len(add_pids)} pids)", flush=True)
+                    print(f"[try_on /look/] OK ({tag}): got {len(extracted)}/{len(add_pids)} pids", flush=True)
                     return {"ok": True, "asset_url": asset_url, "pids": extracted or list(add_pids)}
 
         # 2. Фолбэк через look_model (add/remove относительно базы)
@@ -1363,6 +1362,10 @@ class ImvuClient:
                         print(f"[product3d AP fallback] #{pid} OK via donor (HTTP {r.status_code}->200)", flush=True)
                         r = r_fb
                         use_hdrs = fb_hdrs
+                    else:
+                        print(f"[product3d AP donor FAIL] #{pid} HTTP {r_fb.status_code} | {r_fb.text[:120]}", flush=True)
+                else:
+                    print(f"[product3d] #{pid} no AP donor (self={self.config_path.name})", flush=True)
             if r.status_code != 200:
                 print(f"[product3d] HTTP {r.status_code} | {p_url} | {r.text[:160]}")
                 return {"ok": False, "status": r.status_code, "error": f"Товар #{pid}: HTTP {r.status_code}"}
@@ -1553,9 +1556,10 @@ class ImvuClient:
             pass
 
         attempts = [
-            (f"{inv_base}/user-{target_uid}", {}),
-            (inv_base, {"id": user_uri}),
-            (inv_base, {"cid": int(target_uid)}),
+            (inv_base, {"relations": {"invitee": user_uri}}),
+            (inv_base, {"relations": {"user": user_uri}}),
+            (inv_base, {"relations": {"ref": user_uri}}),
+            (inv_base, {"relations": {"recipient": user_uri}}),
         ]
         for url, body in attempts:
             try:
@@ -1945,7 +1949,8 @@ class ImvuClient:
                         if trig:
                             self.state.part_trigger(sid, trig)
                     elif txt.startswith("*putOnOutfit "):
-                        pids_cnt = max(0, len(txt.split()) - 1)
+                        outfit_pids = [x for x in txt.split()[1:] if x.isdigit()]
+                        pids_cnt = len(outfit_pids)
                         now_ts = time.monotonic()
                         if now_ts - self._last_outfit_log.get(sid, 0.0) > 1.0:
                             self._last_outfit_log[sid] = now_ts
@@ -1954,7 +1959,17 @@ class ImvuClient:
                             who = info.get("dname") or info.get("uname") or sid
                             self.state.add_chat("update", f"🔄 Обновил образ: {who} ({pids_cnt} PID)")
                         if sid and sid != str(self.config.get("user_id")):
-                            self._schedule_participants_refresh(sid)
+                            if outfit_pids:
+                                async def _apply_classic_outfit(u=sid, p_list=outfit_pids):
+                                    res = await asyncio.to_thread(self.try_on_sync, p_list, "auto", u, True)
+                                    if res.get("ok") and res.get("asset_url"):
+                                        rec = dict(self.user_cache.get(u) or await asyncio.to_thread(self._fetch_user_sync, u))
+                                        rec["asset_url"] = res["asset_url"]
+                                        self.user_cache[u] = rec
+                                        self.state.part_upsert(rec)
+                                asyncio.create_task(_apply_classic_outfit())
+                            else:
+                                self._schedule_participants_refresh(sid)
                     elif not txt.startswith("*") and sid != str(self.config.get("user_id")):
                         info = self.user_cache.get(sid) or await asyncio.to_thread(self._fetch_user_sync, sid)
                         self.user_cache[sid] = info
