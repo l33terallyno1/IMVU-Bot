@@ -373,7 +373,7 @@ class AppState:
 
 
 class ImvuClient:
-    def __init__(self, state: AppState, config_path: Path = CONFIG_PATH, inv_cache_path: Path = self.inv_cache_path):
+    def __init__(self, state: AppState, config_path: Path = CONFIG_PATH, inv_cache_path: Path = INVENTORY_CACHE_PATH):
         self.state = state
         self.config_path = config_path
         self.inv_cache_path = inv_cache_path
@@ -855,6 +855,83 @@ class ImvuClient:
         if nxt and nxt.startswith("/"):
             nxt = "https://api.imvu.com" + nxt
         return rooms, nxt or ""
+
+    def fetch_friends_sync(self) -> dict:
+        self.config = self.config or load_config(self.config_path)
+        if not self.config:
+            return {"ok": False, "error": "Нет авторизации."}
+        uid = str(self.config.get("user_id", ""))
+        hdrs = self.headers({
+            "Accept": "application/json; charset=utf-8",
+            "Origin": "https://www.imvu.com",
+            "Referer": "https://www.imvu.com/",
+        })
+        base = f"https://api.imvu.com/user/user-{uid}"
+        friends: list[dict] = []
+        seen: set[str] = set()
+
+        for url, params in (
+            (f"{base}/friends", {"limit": 100}),
+            (f"{base}/online_friends", {"limit": 100}),
+        ):
+            try:
+                r = requests.get(url, params=params, headers=hdrs, timeout=12)
+                if r.status_code != 200:
+                    continue
+                j = r.json()
+                denorm = j.get("denormalized") or {}
+                for k, v in denorm.items():
+                    if not isinstance(v, dict):
+                        continue
+                    data = v.get("data") or {}
+                    m = re.search(r"/user/user-(\d+)$", str(k))
+                    if not m:
+                        continue
+                    fuid = m.group(1)
+                    if fuid == uid or fuid in seen:
+                        continue
+                    name = data.get("avatarname") or data.get("display_name") or data.get("username")
+                    if not name:
+                        continue
+                    seen.add(fuid)
+                    avatar = data.get("avatar_image") or data.get("portrait_url") or data.get("image_url") or ""
+                    if avatar.startswith("//"):
+                        avatar = "https:" + avatar
+                    online = bool(
+                        data.get("online")
+                        or data.get("is_online")
+                        or str(data.get("presence") or "").lower() in ("online", "available", "in_room", "chat")
+                    )
+                    room_ref = str((v.get("relations") or {}).get("current_room") or data.get("room_id") or "")
+                    m_room = re.search(r"room-(\d+-\d+)", room_ref)
+                    friends.append({
+                        "uid": fuid,
+                        "name": str(name),
+                        "avatar": avatar,
+                        "online": online,
+                        "room_id": m_room.group(1) if m_room else "",
+                        "status": str(data.get("status_message") or data.get("presence") or ""),
+                    })
+            except Exception:
+                pass
+
+        # Дополнительно подтягиваем комнаты друзей из room_list-friends, если есть
+        try:
+            rf = requests.get(f"https://api.imvu.com/room_list/room_list-{uid}-friends/rooms", params={"limit": 50}, headers=hdrs, timeout=10)
+            if rf.status_code == 200:
+                rooms, _ = self._extract_rooms_collection(rf.json(), rf.url)
+                by_owner = {str(r.get("owner") or "").lower(): r for r in rooms if r.get("owner")}
+                for fr in friends:
+                    rm = by_owner.get(fr["name"].lower())
+                    if rm:
+                        fr["online"] = True
+                        if not fr["room_id"]:
+                            fr["room_id"] = rm["room_id"]
+        except Exception:
+            pass
+
+        friends.sort(key=lambda x: (not x["online"], x["name"].lower()))
+        return {"ok": True, "friends": friends, "online_count": sum(1 for x in friends if x["online"])}
 
     def fetch_rooms_sync(self, tab: str = "public", query: str = "", lang: str = "", next_url: str = "") -> dict:
         self.config = self.config or load_config(self.config_path)
@@ -2049,6 +2126,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     <button class="d-tab" data-pane="imvu">👔 Наряды</button>
     <button class="d-tab" data-pane="inv">📦 Вещи</button>
     <button class="d-tab" data-pane="mine">🎒 Заметки</button>
+    <button class="d-tab" data-pane="friends">👥 Друзья</button>
     <button class="d-tab" data-pane="room">⚙ Вход</button>
   </div>
   <div class="drawer-body">
@@ -2136,7 +2214,17 @@ WEB_HTML = r"""<!DOCTYPE html>
       <div id="mine-list" class="card-list"></div>
     </div>
 
-    <!-- ВХОД В КОМНАТУ, ПОИСК И АВТОРИЗАЦИЯ -->
+    <!-- ДРУЗЬЯ -->
+    <div class="d-pane" id="pane-friends">
+      <div class="row">
+        <input id="friends-filter" type="text" placeholder="Поиск друга…">
+        <button id="friends-reload-btn" class="btn sm">🔄</button>
+      </div>
+      <div id="friends-status" class="hint">Нажмите «🔄», чтобы загрузить список друзей.</div>
+      <div id="friends-list" class="card-list"></div>
+    </div>
+
+        <!-- ВХОД В КОМНАТУ, ПОИСК И АВТОРИЗАЦИЯ -->
     <div class="d-pane" id="pane-room">
       <div id="lbl-manual-room" class="hint">Ручной вход (ID или ссылка)</div>
       <input id="room-input" type="text" placeholder="Ссылка или ID (211802880-163)">
@@ -2280,7 +2368,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 
   // --- Drawer & Chat Sheet ---
   function toggleDrawer(open) {
-    $("drawer").classList.toggle("open", open);
+    $("drawer")?.classList.toggle("open", open);
     $("drawer-bg").classList.toggle("open", open);
   }
   $("burger-btn").addEventListener("click", () => toggleDrawer(true));
@@ -2294,6 +2382,8 @@ WEB_HTML = r"""<!DOCTYPE html>
       if (btn.dataset.pane === "imvu" && !imvuOutfits.length) loadImvuOutfits();
       if (btn.dataset.pane === "inv" && !invItems.length) loadInventory(false);
       if (btn.dataset.pane === "room" && !roomsLoadedOnce) loadRooms(roomTab, true);
+      if (btn.dataset.pane === "friends" && !friendsLoaded) loadFriends(false);
+      syncFriendsAutoRefresh();
       if (btn.dataset.pane === "worn" || btn.dataset.pane === "triggers") refreshAvatarDetails(false);
     });
   });
@@ -3899,6 +3989,89 @@ WEB_HTML = r"""<!DOCTYPE html>
   $("rooms-lang").addEventListener("change", () => loadRooms("public", true));
   $("rooms-more-btn").addEventListener("click", () => loadRooms(roomTab, false));
 
+
+  // --- Друзья и онлайн-статус ---
+  let friendsList = [];
+  let friendsLoaded = false;
+
+  async function loadFriends(force = true) {
+    if (!force && friendsLoaded) { renderFriends(); return; }
+    $("friends-status").textContent = tr("friends_loading");
+    try {
+      const data = await (await fetch("/api/friends", { cache: "no-store" })).json();
+      if (!data.ok) throw new Error(data.error || "Error");
+      friendsList = data.friends || [];
+      friendsLoaded = true;
+      renderFriends();
+    } catch (e) {
+      $("friends-status").textContent = tr("err_prefix") + e.message;
+    }
+  }
+
+  function renderFriends() {
+    const q = ($("friends-filter").value || "").trim().toLowerCase();
+    const list = q
+      ? friendsList.filter(f => (f.name || "").toLowerCase().includes(q) || String(f.uid || "").includes(q))
+      : friendsList;
+    const onlineCnt = friendsList.filter(f => f.online).length;
+    $("friends-status").textContent = list.length
+      ? tr("friends_count", list.length, onlineCnt)
+      : tr("friends_none");
+    const box = $("friends-list");
+    box.innerHTML = "";
+    for (const f of list) {
+      const card = document.createElement("div");
+      card.className = "item-card";
+      if (f.avatar) {
+        const img = document.createElement("img");
+        img.className = "thumb";
+        img.loading = "lazy";
+        img.src = "/api/proxy?url=" + encodeURIComponent(f.avatar);
+        card.appendChild(img);
+      }
+      const stateTxt = f.online ? tr("online_lbl") : tr("offline_lbl");
+      const sub = f.room_id ? `${stateTxt} • ${f.room_id}` : (f.status ? `${stateTxt} • ${f.status}` : stateTxt);
+      card.appendChild(makeInfoNode(f.name, sub));
+      if (f.room_id) {
+        const goBtn = document.createElement("button");
+        goBtn.className = "btn sm primary";
+        goBtn.textContent = "🚪";
+        goBtn.title = tr("join_friend_room");
+        goBtn.addEventListener("click", () => enterRoomById(f.room_id));
+        card.appendChild(goBtn);
+      }
+      box.appendChild(card);
+    }
+  }
+
+
+  let friendsTimer = null;
+
+  function isFriendsTabActive() {
+    const drawerOpen = $("drawer")?.classList.contains("open");
+    const paneActive = $("pane-friends")?.classList.contains("active");
+    const gateHidden = $("gate-overlay")?.classList.contains("hidden");
+    return Boolean(drawerOpen && paneActive && gateHidden && document.visibilityState === "visible");
+  }
+
+  function syncFriendsAutoRefresh() {
+    if (isFriendsTabActive()) {
+      if (!friendsTimer) {
+        friendsTimer = setInterval(() => {
+          if (isFriendsTabActive()) loadFriends(true);
+        }, 60000);
+      }
+    } else if (friendsTimer) {
+      clearInterval(friendsTimer);
+      friendsTimer = null;
+    }
+  }
+
+  document.addEventListener("visibilitychange", syncFriendsAutoRefresh);
+
+  $("friends-reload-btn").addEventListener("click", () => loadFriends(true));
+  $("friends-filter").addEventListener("input", renderFriends);
+
   $("enter-btn").addEventListener("click", () => enterRoomById($("room-input").value));
   $("leave-btn").addEventListener("click", () => apiPost("/api/action", { action: "leave_room" }));
   $("login-btn").addEventListener("click", () => {
@@ -3950,6 +4123,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       tab_imvu: "👔 Наряды",
       tab_inv: "📦 Вещи",
       tab_mine: "🎒 Заметки",
+      tab_friends: "👥 Друзья",
       tab_room: "⚙ Вход",
       npc_ph: "Имя нового NPC…",
       people_hint: "Нажмите «🎮», чтобы управлять персонажем, смотреть его триггеры/вещи и переодевать.",
@@ -4040,6 +4214,14 @@ WEB_HTML = r"""<!DOCTYPE html>
       chat_ph: "Сообщение…",
       err_prefix: "Ошибка: ",
       lock_title: "Заблокировать доступ",
+      join_friend_room: "Войти в комнату",
+      offline_lbl: "⚪ Оффлайн",
+      online_lbl: "🟢 Онлайн",
+      friends_none: "Друзья не найдены.",
+      friends_count: "Друзей: {0} • Онлайн: {1}",
+      friends_loading: "Загружаю друзей…",
+      friends_hint: "Нажмите «🔄», чтобы загрузить список друзей.",
+      friends_ph: "Поиск друга…",
       admin_title: "👑 Ключи доступа",
       admin_hint: "Создайте ключ для другого пользователя. У него будет отдельный профиль без ваших данных и без админки.",
       admin_label_ph: "Имя / заметка (необязательно)",
@@ -4078,6 +4260,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       tab_imvu: "👔 Outfits",
       tab_inv: "📦 Inventory",
       tab_mine: "🎒 Notes",
+      tab_friends: "👥 Friends",
       tab_room: "⚙ Rooms",
       npc_ph: "New NPC name…",
       people_hint: "Click '🎮' to control an avatar, view its items/triggers and change outfits.",
@@ -4168,6 +4351,14 @@ WEB_HTML = r"""<!DOCTYPE html>
       chat_ph: "Message…",
       err_prefix: "Error: ",
       lock_title: "Lock access",
+      join_friend_room: "Join room",
+      offline_lbl: "⚪ Offline",
+      online_lbl: "🟢 Online",
+      friends_none: "No friends found.",
+      friends_count: "Friends: {0} • Online: {1}",
+      friends_loading: "Loading friends…",
+      friends_hint: "Click "🔄" to load friends.",
+      friends_ph: "Search friend…",
       admin_title: "👑 Access Keys",
       admin_hint: "Create a key for another user. They get an isolated session without your cookies or admin panel.",
       admin_label_ph: "Name / note (optional)",
@@ -4306,6 +4497,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     $("mine-reset-btn").textContent = tr("reset_btn");
 
     if ($("lbl-manual-room")) $("lbl-manual-room").textContent = tr("manual_room");
+    $("friends-filter").placeholder = tr("friends_ph");
     $("room-input").placeholder = tr("room_ph");
     $("enter-btn").textContent = tr("enter");
     $("leave-btn").textContent = tr("leave");
@@ -4359,6 +4551,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     if (viewer3D.running) viewer3D.stop();
     setAdminMode(false);
     toggleDrawer(false);
+    syncFriendsAutoRefresh();
     $("gate-err").textContent = msg;
     $("gate-overlay").classList.remove("hidden");
     setTimeout(() => $("gate-key").focus(), 50);
@@ -4588,7 +4781,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     });
   }
 
-  window.addEventListener("beforeunload", () => viewer3D.stop());
+  window.addEventListener("beforeunload", () => { if (friendsTimer) clearInterval(friendsTimer); viewer3D.stop(); });
   boot();
 })();
 </script>
@@ -4637,6 +4830,8 @@ class RoomSyncHub:
                 "furni_removed": set(),
                 "furni_modified": {},
                 "avatar_looks": {},
+                "seat_assignments": {},
+                "last_triggers": {},
                 "subs": set(),  # (session_id, Queue)
             }
             self._rooms[rid] = rec
@@ -4661,7 +4856,7 @@ class RoomSyncHub:
             if not rec:
                 return
             rec["subs"].discard((session_id, q))
-            if not rec["subs"] and not rec["furni_added"] and not rec["furni_modified"] and not rec["avatar_looks"] and rec["room_shell"] is None:
+            if not rec["subs"] and not rec["furni_added"] and not rec["furni_modified"] and not rec["avatar_looks"] and not rec["seat_assignments"] and not rec["last_triggers"] and rec["room_shell"] is None:
                 self._rooms.pop(rid, None)
 
     def snapshot(self, room_id: str) -> dict:
@@ -4679,6 +4874,8 @@ class RoomSyncHub:
                     "furni_removed": [],
                     "furni_modified": {},
                     "avatar_looks": {},
+                    "seat_assignments": {},
+                    "last_triggers": {},
                 }
             return {
                 "ok": True,
@@ -4688,6 +4885,8 @@ class RoomSyncHub:
                 "furni_removed": list(rec["furni_removed"]),
                 "furni_modified": {k: dict(v) for k, v in rec["furni_modified"].items()},
                 "avatar_looks": {k: dict(v) for k, v in rec["avatar_looks"].items()},
+                "seat_assignments": {k: dict(v) for k, v in rec["seat_assignments"].items()},
+                "last_triggers": dict(rec["last_triggers"]),
             }
 
     def publish(self, room_id: str, sender_session_id: str, delta: dict) -> dict:
@@ -4762,6 +4961,18 @@ class RoomSyncHub:
                 uid = str(delta.get("uid") or "")
                 if uid:
                     rec["avatar_looks"].pop(uid, None)
+            elif kind == "seat_change":
+                uid = str(delta.get("uid") or "")
+                if uid:
+                    rec["seat_assignments"][uid] = {
+                        "seat_furni_id": str(delta.get("seat_furni_id") or "0"),
+                        "seat_number": _safe_int(delta.get("seat_number", 1), 1),
+                    }
+            elif kind == "trigger":
+                uid = str(delta.get("uid") or "")
+                trig = str(delta.get("trigger") or "")
+                if uid and trig:
+                    rec["last_triggers"][uid] = trig
             subs_copy = [(sid, q) for sid, q in rec["subs"] if sid != sender_session_id]
 
         payload = {"sender": sender_session_id, "delta": delta}
@@ -4987,6 +5198,8 @@ def run_server(port: int = DEFAULT_PORT):
             elif path == "/api/room_sync":
                 rid = sess.state.room_id or (parse_qs(parsed.query).get("room_id") or [""])[0]
                 self._send_json(room_hub.snapshot(rid))
+            elif path == "/api/friends":
+                self._send_json(sess.client.fetch_friends_sync())
             elif path == "/api/rooms":
                 qs = parse_qs(parsed.query)
                 tab = (qs.get("tab") or ["public"])[0]
@@ -5124,7 +5337,16 @@ def run_server(port: int = DEFAULT_PORT):
                 elif act == "broadcast_outfit":
                     sess.client.broadcast_outfit(data.get("pids") or [])
                 elif act == "change_seat":
-                    sess.client.change_seat_async(str(data.get("seat_furni_id", "0")), _safe_int(data.get("seat_number", 1), 1))
+                    sfid = str(data.get("seat_furni_id", "0"))
+                    snum = _safe_int(data.get("seat_number", 1), 1)
+                    sess.client.change_seat_async(sfid, snum)
+                    if sess.state.room_id and sess.state.user_id:
+                        room_hub.publish(sess.state.room_id, sess.owner_id, {
+                            "kind": "seat_change",
+                            "uid": str(sess.state.user_id),
+                            "seat_furni_id": sfid,
+                            "seat_number": snum,
+                        })
                 elif act == "login":
                     def _login():
                         kind, msg, cfg = sync_login(
