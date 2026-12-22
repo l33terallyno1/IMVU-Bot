@@ -374,10 +374,24 @@ class AppState:
 
 
 class ImvuClient:
-    def __init__(self, state: AppState, config_path: Path = CONFIG_PATH, inv_cache_path: Path = INVENTORY_CACHE_PATH):
+    def __init__(
+        self,
+        state: AppState,
+        config_path: Path = CONFIG_PATH,
+        inv_cache_path: Path = INVENTORY_CACHE_PATH,
+        host_finder=None,
+        room_hub=None,
+        owner_id: str = "",
+    ):
         self.state = state
         self.config_path = config_path
         self.inv_cache_path = inv_cache_path
+        self._host_finder = host_finder
+        self._room_hub = room_hub
+        self.owner_id = owner_id
+        self.ghost_mode: bool = False
+        self._ghost_host: ImvuClient | None = None
+        self._ghost_announced: bool = False
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
@@ -448,13 +462,23 @@ class ImvuClient:
         self._run_task = self._schedule(self._run_room(room_id))
 
     def leave_room(self):
-        if not self.is_running:
+        if not self.is_running and not self.ghost_mode:
             return
+        was_ghost = self.ghost_mode
+        rid = self.target_chat_id
+        uid = str((self.config or {}).get("user_id", ""))
         self.is_running = False
-        try:
-            self._schedule(self._leave_async()).result(timeout=3)
-        except Exception:
-            pass
+        self.ghost_mode = False
+        self._ghost_host = None
+        if was_ghost:
+            if self._ghost_announced and self._room_hub and rid and uid:
+                self._ghost_announced = False
+                self._room_hub.publish(rid, f"ghost:{self.owner_id}", {"kind": "ghost_leave", "uid": uid})
+        else:
+            try:
+                self._schedule(self._leave_async()).result(timeout=3)
+            except Exception:
+                pass
         self.is_connected = False
         self.target_chat_id = None
         self.target_imq_queue = None
@@ -466,6 +490,20 @@ class ImvuClient:
         text = (text or "").strip()
         if not text:
             return
+        if self.ghost_mode and self.is_connected and self.target_chat_id:
+            self.state.add_chat("self", text)
+            uid = str((self.config or {}).get("user_id", ""))
+            me = self.user_cache.get(uid) or {}
+            who = me.get("dname") or me.get("uname") or (f"ID:{uid}" if uid else "Ghost")
+            if self._room_hub:
+                self._room_hub.publish(self.target_chat_id, f"ghost:{self.owner_id}", {
+                    "kind": "ghost_chat",
+                    "uid": uid,
+                    "who": f"👻 {who}",
+                    "text": text,
+                    "ts": datetime.now().strftime("%H:%M"),
+                })
+            return
         if not self.is_connected or not self.target_imq_queue:
             self.state.add_chat("error", "Вы не в комнате.")
             return
@@ -473,7 +511,7 @@ class ImvuClient:
 
     def send_trigger(self, trig: str):
         trig = (trig or "").strip()
-        if not trig or not self.is_connected or not self.target_imq_queue:
+        if not trig or self.ghost_mode or not self.is_connected or not self.target_imq_queue:
             return
         self._schedule(self._send_system_msg(f"*imvu:trigger {trig}"))
 
@@ -502,6 +540,15 @@ class ImvuClient:
 
     def _change_seat_sync(self, seat_furni_id: str, seat_number: int):
         if not self.config or not self.target_chat_id:
+            return
+        if self.ghost_mode:
+            uid = str(self.config["user_id"])
+            self.my_seat_furni_id = str(seat_furni_id)
+            self.my_seat_number = int(seat_number)
+            if uid in self.user_cache:
+                self.user_cache[uid]["seat_furni_id"] = str(seat_furni_id)
+                self.user_cache[uid]["seat_number"] = int(seat_number)
+            self.state.part_seat(uid, str(seat_furni_id), int(seat_number))
             return
         hdrs = self.headers({
             "Content-Type": "application/json; charset=UTF-8",
@@ -666,6 +713,25 @@ class ImvuClient:
     def fetch_scene3d_sync(self) -> dict:
         if not self.config or not self.target_chat_id:
             return {"ok": False, "error": "Сначала войдите в комнату."}
+        if self.ghost_mode and self._ghost_host:
+            res = self._ghost_host.fetch_scene3d_sync()
+            if not res.get("ok"):
+                return res
+            my_uid = str(self.config.get("user_id", ""))
+            res = dict(res)
+            res["my_uid"] = my_uid
+            res["naked_asset_url"] = self._naked_asset_url or NAKED_ASSET_URL
+            res["current_outfit"] = {
+                "pids": list(self.my_outfit_pids),
+                "original_pids": list(self.my_original_pids),
+                "asset_url": self.my_outfit_asset_url,
+            }
+            parts = list(res.get("participants") or [])
+            me = self.state.participants.get(my_uid) or self.user_cache.get(my_uid)
+            if me and not any(str(x.get("uid")) == my_uid for x in parts):
+                parts.append(dict(me))
+            res["participants"] = parts
+            return res
         room_id = str(self.target_chat_id)
         hdrs = self.headers({
             "Accept": "application/json; charset=utf-8",
@@ -1469,7 +1535,79 @@ class ImvuClient:
                 pass
             self.ws = None
 
-    def _join_room_rest(self, room_id: str) -> str | None:
+    def invite_user_sync(self, room_id: str, target_uid: str) -> bool:
+        if not self.config or not room_id or not str(target_uid).isdigit():
+            return False
+        hdrs = self.headers({
+            "Content-Type": "application/json; charset=UTF-8",
+            "Accept": "application/json; charset=utf-8",
+            "Origin": "https://www.imvu.com",
+            "Referer": f"https://www.imvu.com/next/chat/room-{room_id}/",
+        })
+        user_uri = f"https://api.imvu.com/user/user-{target_uid}"
+        chat_uri = f"https://api.imvu.com/chat/chat-{room_id}"
+        inv_urls: list[str] = []
+        try:
+            gr = requests.get(chat_uri, headers=hdrs, timeout=8)
+            if gr.status_code == 200:
+                rels = gr.json().get("denormalized", {}).get(chat_uri, {}).get("relations") or {}
+                for rk in ("invitations", "invites"):
+                    u = rels.get(rk)
+                    if u:
+                        inv_urls.append(u if u.startswith("http") else "https://api.imvu.com" + u)
+        except Exception:
+            pass
+        for fallback_u in (f"{chat_uri}/invitations", f"https://api.imvu.com/room/room-{room_id}/invitations"):
+            if fallback_u not in inv_urls:
+                inv_urls.append(fallback_u)
+
+        payloads = [
+            {"user": user_uri},
+            {"invitee": user_uri},
+            {"user_id": int(target_uid)},
+        ]
+        for url in inv_urls:
+            for body in payloads:
+                try:
+                    r = requests.post(url, headers=hdrs, json=body, timeout=8)
+                    print(f"[AUTO-INVITE] POST {url} {body} -> HTTP {r.status_code} {r.text[:140]}", flush=True)
+                    if r.status_code in (200, 201, 204):
+                        return True
+                    if r.status_code in (401, 403, 404, 405):
+                        break
+                except Exception as e:
+                    print(f"[AUTO-INVITE] ERR {url}: {e}", flush=True)
+                    break
+        return False
+
+    def _fetch_self_profile_sync(self) -> dict:
+        uid = str((self.config or {}).get("user_id", ""))
+        rec = {
+            "uid": uid,
+            "uname": f"ID:{uid}",
+            "dname": "",
+            "img_url": "",
+            "asset_url": self.my_outfit_asset_url or self._naked_asset_url or NAKED_ASSET_URL,
+            "seat_furni_id": str(self.my_seat_furni_id or "0"),
+            "seat_number": int(self.my_seat_number or 1),
+            "isGhost": True,
+        }
+        if not self.config or not uid.isdigit():
+            return rec
+        try:
+            u_url = f"https://api.imvu.com/user/user-{uid}"
+            r = requests.get(u_url, headers=self.headers({"Accept": "application/json; charset=utf-8"}), timeout=8)
+            if r.status_code == 200:
+                ud = r.json().get("denormalized", {}).get(u_url, {}).get("data", {})
+                if ud:
+                    rec["uname"] = ud.get("username") or ud.get("avatarname") or rec["uname"]
+                    rec["dname"] = ud.get("display_name") or ud.get("avatarname") or ""
+                    rec["img_url"] = ud.get("avatar_image") or ud.get("portrait_url") or ""
+        except Exception:
+            pass
+        return rec
+
+    def _join_room_rest(self, room_id: str) -> tuple[str | None, ImvuClient | None]:
         hdrs = self.headers({
             "Content-Type": "application/json; charset=UTF-8",
             "Accept": "application/json; charset=utf-8",
@@ -1485,22 +1623,139 @@ class ImvuClient:
         self.my_outfit_asset_url = av_rec.get("asset_url") or ""
         self._naked_asset_url = self._fetch_naked_asset_url_sync()
 
+        part_url = f"https://api.imvu.com/chat/chat-{room_id}/participants"
         try:
-            r = requests.post(f"https://api.imvu.com/chat/chat-{room_id}/participants", headers=hdrs, json={}, timeout=10)
+            r = requests.post(part_url, headers=hdrs, json={}, timeout=10)
             if r.status_code not in (200, 201):
-                self.state.add_chat("error", f"Ошибка входа: HTTP {r.status_code}")
-                return None
+                host_sess = self._host_finder(room_id) if self._host_finder else None
+                if host_sess is not None:
+                    self.state.add_chat("system", f"Вход закрыт (HTTP {r.status_code}), отправляю авто-инвайт от хоста…")
+                    invited = host_sess.client.invite_user_sync(room_id, uid)
+                    if invited:
+                        time.sleep(0.6)
+                        r = requests.post(part_url, headers=hdrs, json={}, timeout=10)
+                        if r.status_code in (200, 201):
+                            self.state.add_chat("system", "Авто-инвайт сработал, подключаюсь штатно…")
+                    if r.status_code not in (200, 201):
+                        self.state.add_chat("system", f"IMVU отклонил вход (HTTP {r.status_code}). Переход в Ghost-режим через хоста…")
+                        return None, host_sess.client
+                else:
+                    self.state.add_chat("error", f"Ошибка входа: HTTP {r.status_code}")
+                    return None, None
             g_url = f"https://api.imvu.com/chat/chat-{room_id}"
             gr = requests.get(g_url, headers=hdrs, timeout=10)
             if gr.status_code == 200:
-                return gr.json().get("denormalized", {}).get(g_url, {}).get("data", {}).get("imq_queue")
+                return gr.json().get("denormalized", {}).get(g_url, {}).get("data", {}).get("imq_queue"), None
         except Exception as e:
             self.state.add_chat("error", f"REST ошибка: {e}")
-        return None
+        return None, None
+
+    async def _run_ghost_room(self, room_id: str, host: ImvuClient):
+        self.ghost_mode = True
+        self._ghost_host = host
+        self.target_chat_id = room_id
+        self.target_imq_queue = None
+        self.is_connected = True
+        self.state.set_state(True, room_id)
+        self.state.part_clear()
+
+        my_uid = str((self.config or {}).get("user_id", ""))
+        snap_parts = list((host.state.snapshot().get("participants") or {}).values())
+        if not snap_parts:
+            snap_parts = await asyncio.to_thread(host._fetch_participants_sync)
+        used_seats = set()
+        for p in snap_parts:
+            if str(p.get("uid")) != my_uid:
+                self.state.part_upsert(dict(p))
+                if str(p.get("seat_furni_id", "0")) == "0":
+                    used_seats.add(_safe_int(p.get("seat_number", 1), 1))
+
+        me = await asyncio.to_thread(self._fetch_self_profile_sync)
+        for cand_seat in range(1, 10):
+            if cand_seat not in used_seats:
+                me["seat_number"] = cand_seat
+                break
+        self.my_seat_furni_id = str(me.get("seat_furni_id", "0"))
+        self.my_seat_number = _safe_int(me.get("seat_number", 1), 1)
+        self.user_cache[my_uid] = dict(me)
+        self.state.part_upsert(dict(me))
+
+        if self._room_hub:
+            self._ghost_announced = True
+            self._room_hub.publish(room_id, f"ghost:{self.owner_id}", {"kind": "ghost_join", "participant": dict(me)})
+
+        self.state.add_chat("system", f"👻 Подключено в Ghost-режиме к комнате {room_id}.")
+
+        hq = host.state.subscribe()
+        host_uid = str((host.config or {}).get("user_id", ""))
+        try:
+            while self.is_running and self.ghost_mode:
+                if not host.is_connected or RoomSyncHub._norm_rid(host.target_chat_id or "") != RoomSyncHub._norm_rid(room_id):
+                    alt = self._host_finder(room_id) if self._host_finder else None
+                    if alt is not None and alt.client is not host:
+                        host.state.unsubscribe(hq)
+                        host = alt.client
+                        self._ghost_host = host
+                        host_uid = str((host.config or {}).get("user_id", ""))
+                        hq = host.state.subscribe()
+                        continue
+                    self.state.add_chat("system", "👻 Хост покинул комнату, Ghost-сессия завершена.")
+                    break
+                try:
+                    ev, payload = await asyncio.to_thread(hq.get, True, 0.4)
+                except queue.Empty:
+                    continue
+                if ev == "chat" and isinstance(payload, dict):
+                    kind = str(payload.get("kind") or "")
+                    txt = str(payload.get("text") or "")
+                    if kind == "self":
+                        h_info = host.user_cache.get(host_uid) or host.state.participants.get(host_uid) or {}
+                        h_name = h_info.get("dname") or h_info.get("uname") or (f"ID:{host_uid}" if host_uid else "Host")
+                        self.state.add_chat("chat", f"{h_name}|{txt}")
+                    elif kind in ("chat", "enter", "leave", "update"):
+                        self.state.add_chat(kind, txt)
+                elif ev == "part_upsert" and isinstance(payload, dict):
+                    if str(payload.get("uid", "")) != my_uid:
+                        self.state.part_upsert(dict(payload))
+                elif ev == "part_remove" and isinstance(payload, dict):
+                    ruid = str(payload.get("uid", ""))
+                    if ruid and ruid != my_uid:
+                        self.state.part_remove(ruid)
+                elif ev == "part_seat" and isinstance(payload, dict):
+                    suid = str(payload.get("uid", ""))
+                    if suid and suid != my_uid:
+                        self.state.part_seat(suid, str(payload.get("seat_furni_id", "0")), _safe_int(payload.get("seat_number", 1), 1))
+                elif ev == "part_trigger" and isinstance(payload, dict):
+                    tuid = str(payload.get("uid", ""))
+                    if tuid and tuid != my_uid:
+                        self.state.part_trigger(tuid, str(payload.get("trigger", "")))
+        finally:
+            try:
+                host.state.unsubscribe(hq)
+            except Exception:
+                pass
+            if self._ghost_announced and self._room_hub and my_uid:
+                self._ghost_announced = False
+                self._room_hub.publish(room_id, f"ghost:{self.owner_id}", {"kind": "ghost_leave", "uid": my_uid})
+            was_running = self.is_running
+            self.ghost_mode = False
+            self._ghost_host = None
+            self.is_running = False
+            self.is_connected = False
+            if was_running:
+                self.target_chat_id = None
+                self.state.part_clear()
+                self.state.set_state(False, "")
 
     async def _run_room(self, room_id: str):
         self.target_chat_id = room_id
-        self.target_imq_queue = await asyncio.to_thread(self._join_room_rest, room_id)
+        self.ghost_mode = False
+        self._ghost_host = None
+        imq_q, ghost_host = await asyncio.to_thread(self._join_room_rest, room_id)
+        if ghost_host is not None:
+            await self._run_ghost_room(room_id, ghost_host)
+            return
+        self.target_imq_queue = imq_q
         if not self.target_imq_queue:
             self.is_running = False
             self.state.set_state(False, "")
@@ -2831,7 +3086,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         ph.textContent = (p.uname || "?").slice(0, 1).toUpperCase();
         card.appendChild(ph);
       }
-      const title = (p.dname || p.uname) + (p.isNpc ? " (NPC)" : "");
+      const title = (p.dname || p.uname) + (p.isNpc ? " (NPC)" : (p.isGhost ? " (Ghost)" : ""));
       const sub = `${tr("seat")}: ${p.seat_number || 1}${p.uid === controlledUid ? " • " + tr("controlled") : ""}`;
       card.appendChild(makeInfoNode(title, sub));
 
@@ -4323,6 +4578,18 @@ WEB_HTML = r"""<!DOCTYPE html>
             this._applyRemoteFurniTransform(fid, trData, newlyAdded.has(String(fid)));
           }
         }
+        if (snap.ghosts && typeof snap.ghosts === "object") {
+          let gChanged = false;
+          for (const [uid, g] of Object.entries(snap.ghosts)) {
+            if (!g || !uid || String(uid) === String(myUid)) continue;
+            if (!participants[uid] || participants[uid].isGhost) {
+              participants[uid] = { ...g, uid: String(uid), isGhost: true };
+              this.upsertAvatar(participants[uid], false);
+              gChanged = true;
+            }
+          }
+          if (gChanged) renderPeople();
+        }
         if (snap.avatar_looks && typeof snap.avatar_looks === "object") {
           for (const [uid, look] of Object.entries(snap.avatar_looks)) {
             if (!look || !look.asset_url) continue;
@@ -4350,8 +4617,42 @@ WEB_HTML = r"""<!DOCTYPE html>
     },
 
     handleRemoteSync(delta) {
-      if (!delta || typeof delta !== "object" || !this.running || !this.policy) return;
+      if (!delta || typeof delta !== "object") return;
       const k = delta.kind;
+      if (k === "ghost_chat" && delta.text) {
+        if (String(delta.uid || "") !== String(myUid)) {
+          appendChat({ ts: delta.ts || "--:--", kind: "chat", text: `${delta.who || "Ghost"}|${delta.text}` });
+        }
+        return;
+      }
+      if (k === "ghost_join" && delta.participant && delta.participant.uid) {
+        const g = delta.participant;
+        const uid = String(g.uid);
+        if (uid && uid !== String(myUid) && (!participants[uid] || participants[uid].isGhost)) {
+          participants[uid] = { ...g, uid, isGhost: true };
+          renderPeople();
+          if (this.running && this.policy && this.sceneEstablished) {
+            this.upsertAvatar(participants[uid], false);
+          }
+          appendChat({ ts: "--:--", kind: "enter", text: `👻 Вошёл (Ghost): ${g.dname || g.uname || uid}` });
+        }
+        return;
+      }
+      if (k === "ghost_leave" && delta.uid) {
+        const uid = String(delta.uid);
+        if (uid && uid !== String(myUid) && participants[uid]?.isGhost) {
+          const who = participants[uid].dname || participants[uid].uname || uid;
+          delete participants[uid];
+          delete customLooks[uid];
+          delete activePids[uid];
+          if (this.running && this.policy) this.removeAvatar(uid);
+          if (controlledUid === uid) setControlled(myUid);
+          else renderPeople();
+          appendChat({ ts: "--:--", kind: "leave", text: `👻 Вышел (Ghost): ${who}` });
+        }
+        return;
+      }
+      if (!this.running || !this.policy) return;
       if (!this.sceneEstablished && k !== "room_shell" && k !== "room_shell_reset") {
         this._queuedRemoteDeltas.push(delta);
         return;
@@ -5443,7 +5744,7 @@ class ReusableServer(ThreadingHTTPServer):
 
 
 class UserSession:
-    def __init__(self, owner_id: str, is_admin: bool):
+    def __init__(self, owner_id: str, is_admin: bool, host_finder=None, room_hub=None):
         self.owner_id = owner_id
         self.is_admin = is_admin
         if is_admin:
@@ -5457,7 +5758,14 @@ class UserSession:
             self.outfits_path = udir / "outfits.json"
             self.inv_cache_path = udir / "inventory_cache.json"
         self.state = AppState(config_path=self.config_path, outfits_path=self.outfits_path)
-        self.client = ImvuClient(self.state, config_path=self.config_path, inv_cache_path=self.inv_cache_path)
+        self.client = ImvuClient(
+            self.state,
+            config_path=self.config_path,
+            inv_cache_path=self.inv_cache_path,
+            host_finder=host_finder,
+            room_hub=room_hub,
+            owner_id=owner_id,
+        )
 
 
 class RoomSyncHub:
@@ -5486,6 +5794,7 @@ class RoomSyncHub:
                 "avatar_looks": {},
                 "seat_assignments": {},
                 "last_triggers": {},
+                "ghosts": {},
                 "subs": set(),  # (client_id, Queue)
             }
             self._rooms[rid] = rec
@@ -5510,7 +5819,7 @@ class RoomSyncHub:
             if not rec:
                 return
             rec["subs"].discard((session_id, q))
-            if not rec["subs"] and not rec["furni_added"] and not rec["furni_modified"] and not rec["avatar_looks"] and not rec["seat_assignments"] and not rec["last_triggers"] and rec["room_shell"] is None:
+            if not rec["subs"] and not rec["furni_added"] and not rec["furni_modified"] and not rec["avatar_looks"] and not rec["seat_assignments"] and not rec["last_triggers"] and not rec["ghosts"] and rec["room_shell"] is None:
                 self._rooms.pop(rid, None)
 
     def snapshot(self, room_id: str) -> dict:
@@ -5530,6 +5839,7 @@ class RoomSyncHub:
                     "avatar_looks": {},
                     "seat_assignments": {},
                     "last_triggers": {},
+                    "ghosts": {},
                 }
             return {
                 "ok": True,
@@ -5541,6 +5851,7 @@ class RoomSyncHub:
                 "avatar_looks": {k: dict(v) for k, v in rec["avatar_looks"].items()},
                 "seat_assignments": {k: dict(v) for k, v in rec["seat_assignments"].items()},
                 "last_triggers": dict(rec["last_triggers"]),
+                "ghosts": {k: dict(v) for k, v in rec["ghosts"].items()},
             }
 
     def publish(self, room_id: str, sender_session_id: str, delta: dict) -> dict:
@@ -5631,6 +5942,8 @@ class RoomSyncHub:
                         "asset_url": str(delta.get("asset_url") or ""),
                         "pids": [str(x) for x in (delta.get("pids") or []) if str(x).strip()],
                     }
+                    if uid in rec["ghosts"] and delta.get("asset_url"):
+                        rec["ghosts"][uid]["asset_url"] = str(delta.get("asset_url"))
             elif kind == "avatar_look_reset":
                 uid = str(delta.get("uid") or "")
                 if uid:
@@ -5642,11 +5955,31 @@ class RoomSyncHub:
                         "seat_furni_id": str(delta.get("seat_furni_id") or "0"),
                         "seat_number": _safe_int(delta.get("seat_number", 1), 1),
                     }
+                    if uid in rec["ghosts"]:
+                        rec["ghosts"][uid]["seat_furni_id"] = str(delta.get("seat_furni_id") or "0")
+                        rec["ghosts"][uid]["seat_number"] = _safe_int(delta.get("seat_number", 1), 1)
             elif kind == "trigger":
                 uid = str(delta.get("uid") or "")
                 trig = str(delta.get("trigger") or "")
                 if uid and trig:
                     rec["last_triggers"][uid] = trig
+            elif kind == "ghost_join":
+                g = delta.get("participant")
+                if isinstance(g, dict) and g.get("uid"):
+                    gid = str(g["uid"])
+                    entry = dict(g)
+                    entry["uid"] = gid
+                    entry["isGhost"] = True
+                    rec["ghosts"][gid] = entry
+            elif kind == "ghost_leave":
+                gid = str(delta.get("uid") or "")
+                if gid:
+                    rec["ghosts"].pop(gid, None)
+                    rec["seat_assignments"].pop(gid, None)
+                    rec["avatar_looks"].pop(gid, None)
+                    rec["last_triggers"].pop(gid, None)
+            elif kind == "ghost_chat":
+                pass
             subs_copy = [(sid, q) for sid, q in rec["subs"] if sid != sender_session_id]
 
         payload = {"sender": sender_session_id, "delta": delta}
@@ -5663,12 +5996,30 @@ class RoomSyncHub:
 
 
 class SessionManager:
-    def __init__(self):
+    def __init__(self, room_hub: RoomSyncHub | None = None):
         self._lock = threading.Lock()
+        self.room_hub = room_hub
         self.admin_key = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(10))
         self.user_keys: dict[str, dict] = self._load_keys()
         self.tokens: dict[str, str] = {}
         self.sessions: dict[str, UserSession] = {}
+
+    def find_room_host(self, room_id: str, exclude_owner: str = "") -> UserSession | None:
+        rid = RoomSyncHub._norm_rid(room_id)
+        if not rid:
+            return None
+        with self._lock:
+            cands = [
+                s for s in self.sessions.values()
+                if s.owner_id != exclude_owner
+                and s.client.is_connected
+                and not s.client.ghost_mode
+                and RoomSyncHub._norm_rid(s.client.target_chat_id or "") == rid
+            ]
+        if not cands:
+            return None
+        cands.sort(key=lambda s: (not s.is_admin, s.owner_id))
+        return cands[0]
 
     def _load_keys(self) -> dict[str, dict]:
         if not KEYS_PATH.is_file():
@@ -5693,7 +6044,12 @@ class SessionManager:
         with self._lock:
             sess = self.sessions.get(owner_id)
             if sess is None:
-                sess = UserSession(owner_id, is_admin)
+                sess = UserSession(
+                    owner_id,
+                    is_admin,
+                    host_finder=lambda rid, oid=owner_id: self.find_room_host(rid, exclude_owner=oid),
+                    room_hub=self.room_hub,
+                )
                 self.sessions[owner_id] = sess
             return sess
 
@@ -5806,8 +6162,8 @@ class SessionManager:
 
 
 def run_server(port: int = DEFAULT_PORT):
-    mgr = SessionManager()
     room_hub = RoomSyncHub()
+    mgr = SessionManager(room_hub=room_hub)
     proxy = AssetProxyCache()
 
     class Handler(BaseHTTPRequestHandler):
