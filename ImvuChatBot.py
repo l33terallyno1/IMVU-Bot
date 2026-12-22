@@ -3648,7 +3648,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     _readFurniTransform(fid) {
       if (this.furniTransforms[fid]) return this.furniTransforms[fid];
-      let x = 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0, scale = 1;
+      let x = 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0, scale = 1, rotOrder = 0;
       const spec = (this.lastSceneData?.scene_spec?.furnitureSpecs || []).find(s => String(s.instanceId) === fid);
       if (spec) {
         x = Number(spec.x) || 0; y = Number(spec.y) || 0; z = Number(spec.z) || 0;
@@ -3666,8 +3666,24 @@ WEB_HTML = r"""<!DOCTYPE html>
         }
       } catch {}
       try {
-        const ypr = this._readVec3(this.policy?.getFurnitureYawPitchRoll?.(fid));
-        if (ypr) [yaw, pitch, roll] = ypr;
+        const rawYpr = this.policy?.getFurnitureYawPitchRoll?.(fid);
+        if (Array.isArray(rawYpr) || ArrayBuffer.isView(rawYpr)) {
+          pitch = Number(rawYpr[0]) || 0;
+          yaw = Number(rawYpr[1]) || 0;
+          roll = Number(rawYpr[2]) || 0;
+          if (rawYpr.length > 3 && Number.isFinite(Number(rawYpr[3]))) rotOrder = Number(rawYpr[3]);
+        } else if (rawYpr && typeof rawYpr === "object") {
+          if ("radX" in rawYpr || "radY" in rawYpr || "radZ" in rawYpr) {
+            pitch = Number(rawYpr.radX) || 0;
+            yaw = Number(rawYpr.radY) || 0;
+            roll = Number(rawYpr.radZ) || 0;
+            if ("orderAsFloat" in rawYpr && Number.isFinite(Number(rawYpr.orderAsFloat))) rotOrder = Number(rawYpr.orderAsFloat);
+          } else if ("yaw" in rawYpr || "pitch" in rawYpr || "roll" in rawYpr) {
+            yaw = Number(rawYpr.yaw) || 0;
+            pitch = Number(rawYpr.pitch) || 0;
+            roll = Number(rawYpr.roll) || 0;
+          }
+        }
       } catch {}
       if (Math.max(Math.abs(yaw), Math.abs(pitch), Math.abs(roll)) > 6.5) {
         const k = Math.PI / 180;
@@ -3677,7 +3693,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         const sc = this.policy?.getFurnitureScale?.(fid);
         if (typeof sc === "number" && Number.isFinite(sc) && sc > 0) scale = sc;
       } catch {}
-      const st = { x, y, z, yaw, pitch, roll, scale };
+      const st = { x, y, z, yaw, pitch, roll, scale, rotOrder };
       this.furniTransforms[fid] = st;
       return st;
     },
@@ -3706,7 +3722,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         p?.delete?.();
       } catch {}
       if (!pFan) pFan = "furniture.Floor.01";
-      const q = this._yprToQuat(st.yaw, st.pitch, st.roll);
+      const q = [Number(st.pitch) || 0, Number(st.yaw) || 0, Number(st.roll) || 0, Number(st.rotOrder) || 0];
       this._selfModifying = true;
       try {
         if (!this._modMode && typeof this.policy.getFurnitureOffset === "function") {
@@ -3752,7 +3768,8 @@ WEB_HTML = r"""<!DOCTYPE html>
       else { sign = Number(axisOrDir) || 1; }
       const st = this._readFurniTransform(this.selectedFid);
       const deg = this._getSteps().rot[this.stepIdx];
-      st[axis] = (Number(st[axis]) || 0) + sign * (deg * Math.PI / 180);
+      const rawAng = (Number(st[axis]) || 0) + sign * (deg * Math.PI / 180);
+      st[axis] = ((rawAng + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
       this._applyFurniTransform(this.selectedFid);
     },
 
