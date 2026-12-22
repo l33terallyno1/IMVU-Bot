@@ -1478,6 +1478,43 @@ class ImvuClient:
             if self.is_connected:
                 await self._send_json({"record": "msg_c2g_ping"})
 
+    async def _refresh_participants_diff(self, force_uid: str = ""):
+        if not self.is_connected or not self.target_chat_id:
+            return
+        my_uid = str((self.config or {}).get("user_id", ""))
+        prev_sig = {
+            u: (
+                str(info.get("asset_url") or ""),
+                str(info.get("seat_furni_id") or "0"),
+                _safe_int(info.get("seat_number", 1), 1),
+            )
+            for u, info in self.user_cache.items()
+        }
+        parts = await asyncio.to_thread(self._fetch_participants_sync)
+        if not parts:
+            return
+        for part in parts:
+            u = str(part.get("uid") or "")
+            if not u or u == my_uid:
+                continue
+            sig = (
+                str(part.get("asset_url") or ""),
+                str(part.get("seat_furni_id") or "0"),
+                _safe_int(part.get("seat_number", 1), 1),
+            )
+            if u == force_uid or prev_sig.get(u) != sig:
+                self.state.part_upsert(part)
+
+    def _schedule_participants_refresh(self, uid: str = ""):
+        async def _job():
+            for delay in (0.9, 2.8):
+                await asyncio.sleep(delay)
+                await self._refresh_participants_diff(force_uid=uid)
+        try:
+            asyncio.create_task(_job())
+        except Exception:
+            pass
+
     async def _keepalive_loop(self):
         hdrs = self.headers({
             "Content-Type": "application/json; charset=UTF-8",
@@ -1491,6 +1528,10 @@ class ImvuClient:
             if self.is_connected:
                 try:
                     await asyncio.to_thread(requests.post, url, headers=hdrs, json={}, timeout=10)
+                except Exception:
+                    pass
+                try:
+                    await self._refresh_participants_diff()
                 except Exception:
                     pass
                 # Каждые 60 сек дублируем *use и SeatAssignment для Classic-клиентов
@@ -1602,6 +1643,8 @@ class ImvuClient:
                             self.user_cache[sid] = info
                             who = info.get("dname") or info.get("uname") or sid
                             self.state.add_chat("update", f"🔄 Обновил образ: {who} ({pids_cnt} PID)")
+                        if sid and sid != str(self.config.get("user_id")):
+                            self._schedule_participants_refresh(sid)
                     elif not txt.startswith("*") and sid != str(self.config.get("user_id")):
                         info = self.user_cache.get(sid) or await asyncio.to_thread(self._fetch_user_sync, sid)
                         self.user_cache[sid] = info
@@ -1647,10 +1690,22 @@ class AssetProxyCache:
 
     def __init__(self):
         self._locks = {k: threading.Lock() for k in NORTHSTAR_FILES}
-        self._session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
+        self._local = threading.local()
+        self._session = self._make_session()
+
+    def _make_session(self) -> requests.Session:
+        s = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+        return s
+
+    def _get_session(self) -> requests.Session:
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = self._make_session()
+            self._local.session = s
+        return s
 
     def get_engine_file(self, filename: str) -> tuple[int, str, bytes]:
         spec = NORTHSTAR_FILES.get(filename)
@@ -1684,9 +1739,10 @@ class AssetProxyCache:
         parsed = urlparse(target_url)
         host = (parsed.hostname or "").lower()
         if parsed.scheme not in ("http", "https") or not (host == "imvu.com" or host.endswith(".imvu.com")):
+            print(f"[PROXY 403] {target_url}", flush=True)
             return 403, {"Content-Type": "text/plain"}, b"Forbidden"
 
-        cacheable = host in self.CACHEABLE_HOSTS
+        cacheable = (host in self.CACHEABLE_HOSTS) or (host == "api.imvu.com" and parsed.path.startswith("/bootstrap/"))
         c_bin = c_meta = None
         if cacheable:
             key = hashlib.sha256(f"{target_url}|{accept_hdr}".encode("utf-8")).hexdigest()
@@ -1699,31 +1755,57 @@ class AssetProxyCache:
                 except Exception:
                     pass
 
-        hdrs = {"User-Agent": DEFAULT_UA, "Origin": "https://www.imvu.com", "Referer": "https://www.imvu.com/"}
-        if accept_hdr:
-            hdrs["Accept"] = accept_hdr
+        is_api_img = host == "api.imvu.com" and (
+            parsed.path.startswith("/image_avatar/") or parsed.path.startswith("/rendered_image/")
+        )
+        hdrs = {"User-Agent": DEFAULT_UA}
+        if is_api_img:
+            hdrs["Accept"] = "application/json"
+        else:
+            hdrs["Origin"] = "https://www.imvu.com"
+            hdrs["Referer"] = "https://www.imvu.com/"
+            if accept_hdr:
+                hdrs["Accept"] = accept_hdr
         hdrs.update(extra)
         if host in ("api.imvu.com", "www.imvu.com", "secure.imvu.com"):
             if config:
+                hdrs.pop("User-Agent", None)
                 hdrs = build_api_headers(config, hdrs)
 
-        try:
-            r = self._session.get(target_url, headers=hdrs, timeout=30)
-            out_h = {"Content-Type": r.headers.get("Content-Type", "application/octet-stream")}
-            if "X-Mesh-Quality-Hint" in r.headers:
-                out_h["X-Mesh-Quality-Hint"] = r.headers["X-Mesh-Quality-Hint"]
-            if cacheable and r.status_code == 200 and c_bin and c_meta:
-                try:
-                    c_bin.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = c_bin.with_suffix(".tmp")
-                    tmp.write_bytes(r.content)
-                    tmp.replace(c_bin)
-                    c_meta.write_text(json.dumps({"url": target_url, "headers": out_h}), encoding="utf-8")
-                except Exception:
-                    pass
-            return r.status_code, out_h, r.content
-        except Exception as e:
-            return 502, {"Content-Type": "text/plain"}, str(e).encode("utf-8")
+        last_err = ""
+        for attempt in range(3):
+            try:
+                sess = self._get_session()
+                r = sess.get(target_url, headers=hdrs, timeout=25)
+                if r.status_code == 401 and host == "api.imvu.com" and config and attempt == 0:
+                    hdrs = build_api_headers(config, {"Accept": "application/json"})
+                    continue
+                if r.status_code in (502, 503, 504, 429) and attempt < 2:
+                    print(f"[PROXY RETRY {attempt+1}] HTTP {r.status_code} {target_url}", flush=True)
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                if r.status_code >= 400:
+                    print(f"[PROXY HTTP {r.status_code}] {target_url}", flush=True)
+                out_h = {"Content-Type": r.headers.get("Content-Type", "application/octet-stream")}
+                if "X-Mesh-Quality-Hint" in r.headers:
+                    out_h["X-Mesh-Quality-Hint"] = r.headers["X-Mesh-Quality-Hint"]
+                if cacheable and r.status_code == 200 and c_bin and c_meta:
+                    try:
+                        c_bin.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = c_bin.with_suffix(f".tmp.{threading.get_ident()}")
+                        tmp.write_bytes(r.content)
+                        tmp.replace(c_bin)
+                        c_meta.write_text(json.dumps({"url": target_url, "headers": out_h}), encoding="utf-8")
+                    except Exception:
+                        pass
+                return r.status_code, out_h, r.content
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                print(f"[PROXY ERR {attempt+1}] {target_url} -> {last_err}", flush=True)
+                self._local.session = None
+                if attempt < 2:
+                    time.sleep(0.4 * (attempt + 1))
+        return 502, {"Content-Type": "text/plain"}, last_err.encode("utf-8")
 
 
 WEB_HTML = r"""<!DOCTYPE html>
@@ -2316,6 +2398,12 @@ WEB_HTML = r"""<!DOCTYPE html>
 </section>
 
 <script>
+  window.__imvuErrHook = true;
+  window.addEventListener("error", e => {
+    const box = document.getElementById("gate-err") || document.getElementById("auth-status");
+    if (box) box.textContent = "JS: " + (e.message || e.type);
+  });
+
 (() => {
   const $ = id => document.getElementById(id);
   const COLORS = { system: "#9aa0b5", self: "#3ddc84", error: "#f4547c", enter: "#3ddc84", leave: "#f0a45c", update: "#d7b15c" };
@@ -3350,6 +3438,20 @@ WEB_HTML = r"""<!DOCTYPE html>
       cCfg.moderateTextureDemand = isMob; cCfg.useAntiAlias = false;
       cCfg.enableStudioCameraSetup = true; cCfg.seatSelectorScale = isMob ? 1.15 : 1.0;
 
+      clearTimeout(this._progTimer); this._progTimer = null;
+      clearTimeout(this._progHardTimer); this._progHardTimer = null;
+      clearTimeout(this._progHardTimer); this._progHardTimer = null;
+      this._ncErrLogged = 0;
+      let progDone = false;
+      const finishProg = () => {
+        if (progDone) return;
+        progDone = true;
+        clearTimeout(this._progTimer); this._progTimer = null;
+        clearTimeout(this._progHardTimer); this._progHardTimer = null;
+        this.setProg("", null);
+      };
+      this._progHardTimer = setTimeout(finishProg, 7000);
+
       const joinAll = () => {
         if (this.sceneEstablished || !this.running) return;
         this.sceneEstablished = true;
@@ -3375,18 +3477,37 @@ WEB_HTML = r"""<!DOCTYPE html>
           }
         }
         refreshAvatarDetails(true);
-        this.applyRoomSyncSnapshot(this.pendingRoomSync);
+        const snap = this.pendingRoomSync;
         this.pendingRoomSync = null;
+        try {
+          this.applyRoomSyncSnapshot(snap);
+        } catch (err) {
+          appendChat({ ts: "--:--", kind: "error", text: "Sync err: " + (err?.message || err) });
+        }
+        if (!this._progTimer) this._progTimer = setTimeout(finishProg, 1500);
       };
 
       const comp = NS.LoadCompletion.implement({
-        onProgress: p => this.setProg(`Загрузка 3D: ${Math.round((p || 0) * 100)}%`, 40 + (p || 0) * 60),
+        onProgress: p => {
+          if (progDone) return;
+          const v = Math.max(0, Math.min(1, Number(p) || 0));
+          this.setProg(`Загрузка 3D: ${Math.round(v * 100)}%`, 40 + v * 60);
+          if (v >= 0.99) finishProg();
+        },
         onRoomReady: joinAll,
         onCriticalAssetsReady: joinAll,
         onAllActionsReady: () => {},
-        onAllAssetsFinished: () => { joinAll(); this.setProg("", null); },
-        onCriticalAssetFailure: (c, s, sum) => { appendChat({ ts: "--:--", kind: "error", text: "3D asset: " + sum }); this.setProg("", null); },
-        onNonCriticalAssetFailure: () => {},
+        onAllAssetsFinished: () => { joinAll(); finishProg(); },
+        onCriticalAssetFailure: (c, s, sum) => { appendChat({ ts: "--:--", kind: "error", text: "3D asset: " + sum }); finishProg(); },
+        onNonCriticalAssetFailure: (c, s, sum) => {
+          if (this._ncErrLogged < 5) {
+            this._ncErrLogged++;
+            appendChat({ ts: "--:--", kind: "error", text: "3D furni/asset: " + (sum || s || c || "fail") });
+          }
+          if (this.sceneEstablished && !progDone && !this._progTimer) {
+            this._progTimer = setTimeout(finishProg, 800);
+          }
+        },
       }).deleteLater();
 
       this.policy.establishScene(spec, pCfg, cCfg, comp);
@@ -3768,6 +3889,154 @@ WEB_HTML = r"""<!DOCTYPE html>
       this.syncDelta({ kind: "room_shell_reset" });
     },
 
+    syncDelta(delta) {
+      if (this._applyingRemote || !delta || !delta.kind) return;
+      const rid = (this.lastSceneData && this.lastSceneData.room_id) || roomId || "";
+      if (!rid) return;
+      fetch("/api/room_sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room_id: String(rid), delta }),
+      }).catch(() => {});
+    },
+
+    _removeFurniRemote(fid) {
+      if (!fid || !this.policy || !this.NS) return;
+      try {
+        const cb = this.NS.AsyncResultParticipantOnSeatList.implement({ onSuccess: () => {}, onFailure: () => {} }).deleteLater();
+        this.policy.removeFurnitureItem(String(fid), cb);
+      } catch {}
+      this.roomFurnis = this.roomFurnis.filter(x => String(x.fid) !== String(fid));
+      this.localFurnis = this.localFurnis.filter(x => String(x) !== String(fid));
+      delete this.furniTransforms[fid];
+      delete this.furniParents[fid];
+      if (this.selectedFid === String(fid)) this.selectedFid = "";
+      this.rebuildFurniSelect();
+      if (this.editMode) this._updateEditBar();
+    },
+
+    applyRoomSyncSnapshot(snap) {
+      if (!snap || typeof snap !== "object" || !this.running || !this.policy) return;
+      this._applyingRemote = true;
+      try {
+        if (snap.room_shell && snap.room_shell.asset_url && !this.customRoom) {
+          const curUrl = this.lastSceneData?.scene_spec?.roomAssetUrl || "";
+          if (curUrl !== snap.room_shell.asset_url) {
+            this.pendingRoomSync = { ...snap, room_shell: null };
+            this.swapRoomShell(snap.room_shell.asset_url, snap.room_shell.name || "");
+            return;
+          }
+        }
+        if (Array.isArray(snap.furni_removed)) {
+          for (const fid of snap.furni_removed) this._removeFurniRemote(fid);
+        }
+        if (Array.isArray(snap.furni_added)) {
+          for (const item of snap.furni_added) {
+            if (!item) continue;
+            const fid = String(item.fid || item.instanceId || "");
+            if (fid && this.localFurnis.includes(fid)) continue;
+            const prod = item.prod || {
+              pid: item.pid || "",
+              name: item.name || "",
+              asset_url: item.asset_url || "",
+              category_id: item.category_id || 0,
+            };
+            if (prod.asset_url) this.addLocalFurniture(prod, fid, item.node || "", false);
+          }
+        }
+        if (snap.furni_modified && typeof snap.furni_modified === "object") {
+          for (const [fid, trData] of Object.entries(snap.furni_modified)) {
+            if (!trData || typeof trData !== "object") continue;
+            this.furniTransforms[fid] = {
+              x: Number(trData.x || 0), y: Number(trData.y || 0), z: Number(trData.z || 0),
+              yaw: Number(trData.yaw || 0), pitch: Number(trData.pitch || 0), roll: Number(trData.roll || 0),
+              scale: Number(trData.scale || 1),
+            };
+            if (trData.pFan) this.furniParents[fid] = trData.pFan;
+            try { this._applyFurniTransform(fid, false); } catch {}
+          }
+        }
+        if (snap.avatar_looks && typeof snap.avatar_looks === "object") {
+          for (const [uid, look] of Object.entries(snap.avatar_looks)) {
+            if (!look || !look.asset_url) continue;
+            customLooks[uid] = look.asset_url;
+            if (Array.isArray(look.pids)) activePids[uid] = look.pids;
+            if (participants[uid]) this.upsertAvatar(participants[uid], false, look.asset_url);
+          }
+        }
+        if (snap.seat_assignments && typeof snap.seat_assignments === "object") {
+          for (const [uid, seat] of Object.entries(snap.seat_assignments)) {
+            if (!seat || !participants[uid]) continue;
+            participants[uid].seat_furni_id = String(seat.seat_furni_id ?? seat.fid ?? "0");
+            participants[uid].seat_number = Number(seat.seat_number ?? seat.seat ?? 1);
+            this.upsertAvatar(participants[uid], false);
+          }
+        }
+        if (snap.last_triggers && typeof snap.last_triggers === "object") {
+          for (const [uid, trig] of Object.entries(snap.last_triggers)) {
+            if (trig) this.playTrigger(uid, trig);
+          }
+        }
+      } finally {
+        this._applyingRemote = false;
+      }
+    },
+
+    handleRemoteSync(delta) {
+      if (!delta || typeof delta !== "object" || !this.running || !this.policy) return;
+      this._applyingRemote = true;
+      try {
+        const k = delta.kind;
+        if (k === "avatar_look" && delta.uid && delta.asset_url) {
+          const uid = String(delta.uid);
+          customLooks[uid] = delta.asset_url;
+          if (Array.isArray(delta.pids)) activePids[uid] = delta.pids;
+          if (participants[uid]) this.upsertAvatar(participants[uid], false, delta.asset_url);
+        } else if (k === "trigger" && delta.uid && delta.trigger) {
+          this.playTrigger(String(delta.uid), String(delta.trigger));
+        } else if (k === "seat" && delta.uid) {
+          const uid = String(delta.uid);
+          if (participants[uid]) {
+            participants[uid].seat_furni_id = String(delta.seat_furni_id ?? delta.fid ?? "0");
+            participants[uid].seat_number = Number(delta.seat_number ?? delta.seat ?? 1);
+            this.upsertAvatar(participants[uid], false);
+            renderPeople();
+          }
+        } else if (k === "furni_add") {
+          const fid = String(delta.fid || delta.instanceId || "");
+          if (!fid || !this.localFurnis.includes(fid)) {
+            const prod = delta.prod || {
+              pid: delta.pid || "",
+              name: delta.name || "",
+              asset_url: delta.asset_url || "",
+              category_id: delta.category_id || 0,
+            };
+            if (prod.asset_url) this.addLocalFurniture(prod, fid, delta.node || "", false);
+          }
+        } else if (k === "furni_modify" && delta.fid && delta.transform) {
+          const fid = String(delta.fid);
+          const trData = delta.transform;
+          this.furniTransforms[fid] = {
+            x: Number(trData.x || 0), y: Number(trData.y || 0), z: Number(trData.z || 0),
+            yaw: Number(trData.yaw || 0), pitch: Number(trData.pitch || 0), roll: Number(trData.roll || 0),
+            scale: Number(trData.scale || 1),
+          };
+          if (trData.pFan) this.furniParents[fid] = trData.pFan;
+          try { this._applyFurniTransform(fid, false); } catch {}
+        } else if (k === "furni_remove" && delta.fid) {
+          this._removeFurniRemote(String(delta.fid));
+        } else if (k === "furni_clear_local" && Array.isArray(delta.fids)) {
+          for (const fid of delta.fids) this._removeFurniRemote(String(fid));
+        } else if (k === "room_shell" && delta.asset_url) {
+          this.swapRoomShell(delta.asset_url, delta.name || "");
+        } else if (k === "room_shell_reset") {
+          this.restoreOriginalRoom();
+        }
+      } finally {
+        this._applyingRemote = false;
+      }
+    },
+
     _updateLabels(labels) {
       const box = $("labels");
       if (!labels) return;
@@ -3793,6 +4062,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     stop() {
       clearTimeout(this._spawnTimer); this._spawnTimer = null;
+      clearTimeout(this._progTimer); this._progTimer = null;
       this.starting = false; this.running = false; this.sceneEstablished = false;
       this.editMode = false; this.selectedFid = "";
       $("edit-btn").classList.remove("active");
@@ -4357,7 +4627,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       friends_none: "No friends found.",
       friends_count: "Friends: {0} • Online: {1}",
       friends_loading: "Loading friends…",
-      friends_hint: "Click "🔄" to load friends.",
+      friends_hint: "Click «🔄» to load friends.",
       friends_ph: "Search friend…",
       admin_title: "👑 Access Keys",
       admin_hint: "Create a key for another user. They get an isolated session without your cookies or admin panel.",
@@ -5219,7 +5489,8 @@ def run_server(port: int = DEFAULT_PORT):
                 target = (qs.get("url") or [""])[0]
                 acc = self.headers.get("X-Proxy-Accept") or self.headers.get("Accept", "")
                 extra = {k: self.headers[k] for k in ("X-Mesh-Quality-Hint", "X-Imvu-Application") if self.headers.get(k)}
-                code, hdrs, body = proxy.proxy_get(target, acc, extra, config=sess.client.config)
+                cfg = sess.client.config or load_config(sess.client.config_path)
+                code, hdrs, body = proxy.proxy_get(target, acc, extra, config=cfg)
                 self._send(code, hdrs.get("Content-Type", "application/octet-stream"), body, extra=hdrs)
             elif path == "/api/events":
                 try:
