@@ -1985,31 +1985,47 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   .trig-btn:hover { border-color: var(--accent); background: rgba(201,60,208,0.18); }
 
-  /* Панель 3D-редактора мебели и поз */
+  /* Панель 3D-редактора мебели и поз (фиксированная сетка без прыжков) */
   .edit-bar {
     position: fixed; left: 50%; bottom: 40px; transform: translateX(-50%);
-    max-width: calc(100% - 12px); z-index: 22;
+    width: min(364px, calc(100vw - 12px)); z-index: 22;
     background: var(--panel); border: 1px solid var(--border);
-    border-radius: 12px; padding: 6px 8px; backdrop-filter: blur(12px);
-    display: none; flex-direction: column; align-items: center; gap: 5px;
+    border-radius: 12px; padding: 7px 8px; backdrop-filter: blur(12px);
+    display: none; flex-direction: column; gap: 5px;
   }
   .edit-bar.open { display: flex; }
-  .edit-row {
-    display: flex; align-items: center; justify-content: center;
-    gap: 4px; flex-wrap: wrap; width: 100%;
+  .edit-row-top {
+    display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 34px);
+    gap: 4px; width: 100%; align-items: center;
+  }
+  .edit-row-modes {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)) 54px;
+    gap: 4px; width: 100%; align-items: center;
+  }
+  .edit-pad {
+    display: flex; flex-direction: column; gap: 4px; width: 100%;
+  }
+  .edit-grid-6 {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 4px; width: 100%;
   }
   .edit-bar .btn.sm {
-    min-width: 32px; height: 32px; padding: 0 7px; font-size: 13px;
+    min-width: 0; width: 100%; height: 32px; padding: 0;
+    font-size: 12px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center;
+    white-space: nowrap; overflow: hidden;
     touch-action: manipulation; user-select: none;
   }
   .edit-bar .btn.sm.active { background: var(--accent); border-color: var(--accent); color: #fff; }
   .edit-bar select {
-    width: auto; max-width: 155px; height: 32px; padding: 0 8px; font-size: 12px;
+    width: 100%; min-width: 0; height: 32px; padding: 0 8px; font-size: 12px;
   }
   .edit-coords {
+    width: 100%; height: 16px; line-height: 16px; text-align: center;
     font-size: 11px; color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
   /* Нижняя всплывающая плашка мини-чата */
@@ -2355,33 +2371,41 @@ WEB_HTML = r"""<!DOCTYPE html>
 
 <!-- Панель 3D-редактора мебели и поз -->
 <div id="edit-bar" class="edit-bar">
-  <div class="edit-row">
+  <div class="edit-row-top">
     <select id="edit-furni-sel" title="Выбрать мебель или позу">
       <option value="">— Мебель / Поза —</option>
     </select>
+    <button id="edit-focus-btn" class="btn sm" title="Камера на предмет" disabled>🎯</button>
+    <button id="edit-reset-btn" class="btn sm" title="Сбросить трансформацию" disabled>↺</button>
+    <button id="edit-del-btn" class="btn sm danger" title="Удалить предмет" disabled>🗑</button>
+  </div>
+  <div class="edit-row-modes">
     <button class="btn sm active" data-gizmo="PREVIEW" title="Пульт (позы + можно садиться)">🎮</button>
     <button class="btn sm" data-gizmo="TRANSLATE" title="3D Гизмо: Сдвиг">✥</button>
     <button class="btn sm" data-gizmo="ROTATE_Y_ONLY" title="3D Гизмо: Поворот Y">↻</button>
     <button class="btn sm" data-gizmo="ROTATE" title="3D Гизмо: 3D Поворот">🌐</button>
     <button class="btn sm" data-gizmo="SCALE" title="3D Гизмо: Размер">⤢</button>
-    <button id="edit-focus-btn" class="btn sm" title="Камера на предмет" disabled>🎯</button>
-    <button id="edit-reset-btn" class="btn sm" title="Сбросить трансформацию" disabled>↺</button>
-    <button id="edit-del-btn" class="btn sm danger" title="Удалить предмет" disabled>🗑</button>
+    <button id="edit-step-btn" class="btn sm" title="Шаг перемещения">0.25</button>
   </div>
-  <div class="edit-row" id="edit-pad">
-    <button id="edit-step-btn" class="btn sm" title="Шаг перемещения">0.5</button>
-    <button class="btn sm" data-move="x:-1" title="X -" disabled>◀</button>
-    <button class="btn sm" data-move="x:1" title="X +" disabled>▶</button>
-    <button class="btn sm" data-move="z:-1" title="Z -" disabled>▲</button>
-    <button class="btn sm" data-move="z:1" title="Z +" disabled>▼</button>
-    <button class="btn sm" data-move="y:1" title="Высота +" disabled>⬆</button>
-    <button class="btn sm" data-move="y:-1" title="Высота -" disabled>⬇</button>
-    <button class="btn sm" data-rot="-1" title="Поворот влево" disabled>⟲</button>
-    <button class="btn sm" data-rot="1" title="Поворот вправо" disabled>⟳</button>
-    <button class="btn sm" data-scl="-1" title="Меньше" disabled>－</button>
-    <button class="btn sm" data-scl="1" title="Больше" disabled>＋</button>
+  <div class="edit-pad" id="edit-pad">
+    <div class="edit-grid-6">
+      <button class="btn sm" data-move="x:-1" title="Сдвиг X -" disabled>X−</button>
+      <button class="btn sm" data-move="x:1" title="Сдвиг X +" disabled>X+</button>
+      <button class="btn sm" data-move="y:-1" title="Высота Y -" disabled>Y−</button>
+      <button class="btn sm" data-move="y:1" title="Высота Y +" disabled>Y+</button>
+      <button class="btn sm" data-move="z:-1" title="Сдвиг Z -" disabled>Z−</button>
+      <button class="btn sm" data-move="z:1" title="Сдвиг Z +" disabled>Z+</button>
+    </div>
+    <div class="edit-grid-6">
+      <button class="btn sm" data-rot="yaw:-1" title="Поворот влево (Y)" disabled>⟲</button>
+      <button class="btn sm" data-rot="yaw:1" title="Поворот вправо (Y)" disabled>⟳</button>
+      <button class="btn sm" data-rot="pitch:-1" title="Наклон -" disabled>P−</button>
+      <button class="btn sm" data-rot="pitch:1" title="Наклон +" disabled>P+</button>
+      <button class="btn sm" data-scl="-1" title="Меньше" disabled>－</button>
+      <button class="btn sm" data-scl="1" title="Больше" disabled>＋</button>
+    </div>
   </div>
-  <div id="edit-coords" class="edit-coords"></div>
+  <div id="edit-coords" class="edit-coords">—</div>
 </div>
 
 <!-- Нижняя выдвижная плашка чата -->
@@ -3569,23 +3593,31 @@ WEB_HTML = r"""<!DOCTYPE html>
       for (const s of specs) {
         maxAbs = Math.max(maxAbs, Math.abs(Number(s.x) || 0), Math.abs(Number(s.y) || 0), Math.abs(Number(s.z) || 0));
       }
+      if (this.policy?.getFurnitureOffset) {
+        for (const f of this.roomFurnis.slice(0, 12)) {
+          try {
+            const off = this._readVec3(this.policy.getFurnitureOffset(f.fid));
+            if (off) maxAbs = Math.max(maxAbs, Math.abs(off[0]), Math.abs(off[1]), Math.abs(off[2]));
+          } catch {}
+        }
+      }
       this.unitScale = maxAbs > 40 ? 1000 : 1;
       this._updateStepBtn();
     },
 
     _getSteps() {
       return this.unitScale > 1
-        ? { move: [25, 100, 400], rot: [5, 15, 45], scl: [0.05, 0.15, 0.3], lbl: ["25", "100", "400"] }
-        : { move: [0.05, 0.25, 1.0], rot: [5, 15, 45], scl: [0.05, 0.15, 0.3], lbl: ["0.05", "0.25", "1.0"] };
+        ? { move: [25, 100, 400, 1000], rot: [5, 15, 45, 90], scl: [0.05, 0.15, 0.3, 0.5], lbl: ["25", "100", "400", "1000"] }
+        : { move: [0.05, 0.25, 1.0, 5.0], rot: [5, 15, 45, 90], scl: [0.05, 0.15, 0.3, 0.5], lbl: ["0.05", "0.25", "1.0", "5.0"] };
     },
 
     _updateStepBtn() {
       const btn = $("edit-step-btn");
-      if (btn) btn.textContent = this._getSteps().lbl[this.stepIdx];
+      if (btn) btn.textContent = this._getSteps().lbl[this.stepIdx] || "0.25";
     },
 
     cycleStep() {
-      this.stepIdx = (this.stepIdx + 1) % 3;
+      this.stepIdx = (this.stepIdx + 1) % 4;
       this._updateStepBtn();
     },
 
@@ -3650,28 +3682,52 @@ WEB_HTML = r"""<!DOCTYPE html>
       return st;
     },
 
+    _callModify(fid, pFid, pFan, q, st, mode) {
+      const w = mode.endsWith("_w1") ? 1 : 0;
+      const off = [st.x, st.y, st.z, w];
+      if (mode.startsWith("offset_quat")) {
+        this.policy.modifyFurnitureItem("UNDO/REDO", fid, pFid, pFan, pFid, pFan, off, q, st.scale);
+      } else {
+        this.policy.modifyFurnitureItem("UNDO/REDO", fid, pFid, pFan, pFid, pFan, q, off, st.scale);
+      }
+    },
+
     _applyFurniTransform(fid, broadcast = true) {
       if (!fid || !this.policy) return;
       const st = this._readFurniTransform(fid);
       let pFid = "", pFan = this.furniParents[fid] || "";
-      if (this.gizmoMode !== "PREVIEW") {
-        try {
-          const p = this.policy.getParentFurnitureAttachmentNode?.(fid);
-          if (p && p.fan) {
-            pFid = String(p.fid || "");
-            pFan = String(p.fan || "");
-            this.furniParents[fid] = pFan;
-          }
-        } catch {}
-      }
+      try {
+        const p = this.policy.getParentFurnitureAttachmentNode?.(fid);
+        if (p && p.fan) {
+          pFid = String(p.fid || "");
+          pFan = String(p.fan || "");
+          this.furniParents[fid] = pFan;
+        }
+        p?.delete?.();
+      } catch {}
       if (!pFan) pFan = "furniture.Floor.01";
       const q = this._yprToQuat(st.yaw, st.pitch, st.roll);
       this._selfModifying = true;
       try {
-        this.policy.modifyFurnitureItem(
-          "UNDO/REDO", fid, pFid, pFan, pFid, pFan,
-          q, [st.x, st.y, st.z, 0], st.scale
-        );
+        if (!this._modMode && typeof this.policy.getFurnitureOffset === "function") {
+          const dist = (a, b) => a ? Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) : 1e9;
+          const target = [st.x, st.y, st.z];
+          const modes = ["offset_quat", "quat_offset", "offset_quat_w1", "quat_offset_w1"];
+          let bestMode = "offset_quat", bestErr = 1e9, worstErr = 0;
+          for (const m of modes) {
+            try {
+              this._callModify(fid, pFid, pFan, q, st, m);
+              const curOff = this._readVec3(this.policy.getFurnitureOffset(fid));
+              const err = dist(curOff, target);
+              if (err < bestErr) { bestErr = err; bestMode = m; }
+              if (err < 1e8 && err > worstErr) worstErr = err;
+            } catch {}
+          }
+          if (worstErr - bestErr > 1e-4) this._modMode = bestMode;
+          this._callModify(fid, pFid, pFan, q, st, this._modMode || bestMode);
+        } else {
+          this._callModify(fid, pFid, pFan, q, st, this._modMode || "offset_quat");
+        }
       } catch (e) {
         appendChat({ ts: "--:--", kind: "error", text: "Редактор: " + e.message });
       } finally {
@@ -3689,11 +3745,14 @@ WEB_HTML = r"""<!DOCTYPE html>
       this._applyFurniTransform(this.selectedFid);
     },
 
-    rotateSelected(dir) {
+    rotateSelected(axisOrDir, dir) {
       if (!this.selectedFid || !this.policy) return;
+      let axis = "yaw", sign = 1;
+      if (typeof axisOrDir === "string") { axis = axisOrDir; sign = Number(dir) || 1; }
+      else { sign = Number(axisOrDir) || 1; }
       const st = this._readFurniTransform(this.selectedFid);
       const deg = this._getSteps().rot[this.stepIdx];
-      st.yaw = (Number(st.yaw) || 0) + dir * (deg * Math.PI / 180);
+      st[axis] = (Number(st[axis]) || 0) + sign * (deg * Math.PI / 180);
       this._applyFurniTransform(this.selectedFid);
     },
 
@@ -3708,11 +3767,11 @@ WEB_HTML = r"""<!DOCTYPE html>
     _renderEditCoords() {
       const el = $("edit-coords");
       if (!el) return;
-      if (!this.selectedFid) { el.textContent = ""; return; }
+      if (!this.selectedFid) { el.textContent = "—"; return; }
       const st = this._readFurniTransform(this.selectedFid);
       const dec = this.unitScale > 1 ? 0 : 2;
       const deg = Math.round(((st.yaw * 180 / Math.PI) % 360 + 360) % 360);
-      el.textContent = `X:${st.x.toFixed(dec)} Y:${st.y.toFixed(dec)} Z:${st.z.toFixed(dec)}  ↻${deg}°  ×${st.scale.toFixed(2)}`;
+      el.textContent = `X:${st.x.toFixed(dec)} Y:${st.y.toFixed(dec)} Z:${st.z.toFixed(dec)} ↻${deg}° ×${st.scale.toFixed(2)}`;
     },
 
     toggleEditMode() {
@@ -4069,7 +4128,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       $("edit-bar").classList.remove("open");
       $("seats-btn").classList.toggle("active", this.showSeats);
       this.inhabited = {}; this.inhabitedAsset = {};
-      this.localFurnis = []; this.roomFurnis = []; this.customRoom = false; this.furniTransforms = {}; this.furniParents = {};
+      this.localFurnis = []; this.roomFurnis = []; this.customRoom = false; this.furniTransforms = {}; this.furniParents = {}; this._modMode = null;
       try { this.ro?.disconnect(); } catch {}
       try { this.fTimer?.stop(); this.fTimer?.delete(); } catch {}
       try { this.gesture?.delete(); } catch {}
@@ -4123,8 +4182,9 @@ WEB_HTML = r"""<!DOCTYPE html>
     bindHold(btn, () => viewer3D.nudgeSelected(axis, Number(dir)));
   });
   document.querySelectorAll("#edit-pad [data-rot]").forEach(btn => {
-    const dir = Number(btn.dataset.rot);
-    bindHold(btn, () => viewer3D.rotateSelected(dir));
+    const parts = btn.dataset.rot.split(":");
+    if (parts.length === 2) bindHold(btn, () => viewer3D.rotateSelected(parts[0], Number(parts[1])));
+    else bindHold(btn, () => viewer3D.rotateSelected("yaw", Number(parts[0])));
   });
   document.querySelectorAll("#edit-pad [data-scl]").forEach(btn => {
     const dir = Number(btn.dataset.scl);
