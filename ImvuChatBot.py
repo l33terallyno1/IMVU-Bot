@@ -34,6 +34,7 @@ except Exception as e:
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
+AP_CONFIG_PATH = APP_DIR / "ap_config.json"
 OUTFITS_PATH = APP_DIR / "outfits.json"
 INVENTORY_CACHE_PATH = APP_DIR / "inventory_cache.json"
 USERS_DIR = APP_DIR / "users"
@@ -412,6 +413,22 @@ class ImvuClient:
     def headers(self, extra: dict | None = None) -> dict:
         return build_api_headers(self.config, extra)
 
+    def _ap_fallback_config(self) -> dict | None:
+        my_uid = str((self.config or {}).get("user_id", ""))
+        for cand_path in (AP_CONFIG_PATH, CONFIG_PATH):
+            if cand_path == self.config_path:
+                continue
+            cfg = load_config(cand_path)
+            if cfg and cfg.get("osCsid") and str(cfg.get("user_id", "")) != my_uid:
+                return cfg
+        return None
+
+    def _ap_fallback_headers(self, extra: dict | None = None) -> dict | None:
+        cfg = self._ap_fallback_config()
+        if not cfg:
+            return None
+        return build_api_headers(cfg, extra)
+
     def enter_room(self, raw_room: str):
         room_id = parse_room_id(raw_room)
         if not room_id:
@@ -527,21 +544,30 @@ class ImvuClient:
         hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
 
         av_url = f"https://api.imvu.com/avatar/avatar-{uid}"
-        try:
-            r = requests.get(av_url, headers=hdrs, timeout=10)
-            if r.status_code == 200:
-                j = r.json()
-                denorm = j.get("denormalized") or {}
-                node = denorm.get(av_url) or denorm.get(j.get("id") or "") or next(iter(denorm.values()), {})
-                d = (node or {}).get("data") or {}
-                out["pids"] = extract_look_pids(j)
-                out["asset_url"] = d.get("asset_url") or ""
-                out["legacy_message"] = d.get("legacy_message") or ""
-                out["gender"] = (d.get("gender") or "").lower()
-                if out["pids"]:
-                    return out
-        except Exception as e:
-            print(f"[_fetch_avatar_record_sync] {av_url} error: {e}")
+        hdr_list = [hdrs]
+        fb_hdrs = self._ap_fallback_headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        if fb_hdrs:
+            hdr_list.append(fb_hdrs)
+        for req_h in hdr_list:
+            try:
+                r = requests.get(av_url, headers=req_h, timeout=10)
+                if r.status_code == 200:
+                    j = r.json()
+                    denorm = j.get("denormalized") or {}
+                    node = denorm.get(av_url) or denorm.get(j.get("id") or "") or next(iter(denorm.values()), {})
+                    d = (node or {}).get("data") or {}
+                    pids = extract_look_pids(j)
+                    if len(pids) > len(out["pids"]):
+                        out["pids"] = pids
+                        out["asset_url"] = d.get("asset_url") or out["asset_url"]
+                        out["legacy_message"] = d.get("legacy_message") or out["legacy_message"]
+                        out["gender"] = (d.get("gender") or "").lower() or out["gender"]
+                    if out["pids"] and req_h is hdrs and not fb_hdrs:
+                        return out
+            except Exception as e:
+                print(f"[_fetch_avatar_record_sync] {av_url} error: {e}")
+        if out["pids"]:
+            return out
 
         lm_url = f"https://api.imvu.com/look_model/look_model-avatar-{uid}"
         try:
@@ -1167,29 +1193,44 @@ class ImvuClient:
         uid = str(target_uid or self.config.get("user_id", "")).strip()
         hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
 
-        # 1. Прямая сборка точного состава через GET /look/<pids> (плоский JSON с assetURL)
+        fb_hdrs = self._ap_fallback_headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+
+        def _fetch_look(req_url: str, req_h: dict) -> tuple[str, list[str], int]:
+            try:
+                r = requests.get(req_url, headers=req_h, timeout=12)
+                if r.status_code != 200:
+                    print(f"[try_on /look/] HTTP {r.status_code} | {r.url} | {r.text[:200]}")
+                    return "", [], r.status_code
+                j = r.json()
+                a_url = j.get("assetURL") or ""
+                if not a_url:
+                    for v in (j.get("denormalized") or {}).values():
+                        if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                            a_url = v["data"]["asset_url"]
+                            break
+                return a_url, extract_look_pids(j), 200
+            except Exception as e:
+                print(f"[try_on /look/] error: {e}")
+                return "", [], 0
+
+        # 1. Прямая сборка точного состава через GET /look/<pids> (с автофолбэком на AP-донора)
         if replace and (look_url or add_pids):
             clean_url = (
                 look_url if (look_url and "api.imvu.com/look/" in look_url)
                 else f"https://api.imvu.com/look/{','.join(add_pids)}"
             )
-            try:
-                r = requests.get(clean_url, headers=hdrs, timeout=12)
-                if r.status_code == 200:
-                    j = r.json()
-                    asset_url = j.get("assetURL") or ""
-                    if not asset_url:
-                        for v in (j.get("denormalized") or {}).values():
-                            if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
-                                asset_url = v["data"]["asset_url"]
-                                break
-                    if asset_url:
-                        pids = extract_look_pids(j) or list(add_pids)
-                        return {"ok": True, "asset_url": asset_url, "pids": pids}
-                else:
-                    print(f"[try_on /look/] HTTP {r.status_code} | {r.url} | {r.text[:200]}")
-            except Exception as e:
-                print(f"[try_on /look/] error: {e}")
+            asset_url, extracted, code = _fetch_look(clean_url, hdrs)
+            missing = [p for p in add_pids if extracted and p not in extracted]
+            if fb_hdrs and (not asset_url or missing):
+                fb_asset, fb_extracted, fb_code = _fetch_look(clean_url, fb_hdrs)
+                if fb_asset:
+                    orig_hits = sum(1 for p in add_pids if p in extracted)
+                    fb_hits = sum(1 for p in add_pids if p in fb_extracted)
+                    if not asset_url or fb_hits > orig_hits or (not extracted and fb_extracted):
+                        print(f"[try_on AP fallback] OK via donor (HTTP {code}->{fb_code}, matched {orig_hits}->{fb_hits})", flush=True)
+                        return {"ok": True, "asset_url": fb_asset, "pids": fb_extracted or list(add_pids)}
+            if asset_url:
+                return {"ok": True, "asset_url": asset_url, "pids": extracted or list(add_pids)}
 
         # 2. Фолбэк через look_model (add/remove относительно базы)
         params: dict[str, str] = {}
@@ -1212,23 +1253,31 @@ class ImvuClient:
             urls.append(f"https://api.imvu.com/look_model/look_model-avatar-{self.config['user_id']}")
 
         last_err = "Не удалось собрать образ."
-        for base_url in urls:
-            try:
-                r = requests.get(base_url, params=params, headers=hdrs, timeout=12)
-                if r.status_code != 200:
-                    last_err = f"HTTP {r.status_code} | {r.url}"
-                    print(f"[try_on look_model] {last_err} | {r.text[:200]}")
-                    continue
-                j = r.json()
-                for v in (j.get("denormalized") or {}).values():
-                    if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
-                        return {
-                            "ok": True,
-                            "asset_url": v["data"]["asset_url"],
-                            "pids": extract_look_pids(j),
-                        }
-            except Exception as e:
-                last_err = str(e)
+        best_res = None
+        for req_h in ([hdrs, fb_hdrs] if fb_hdrs else [hdrs]):
+            for base_url in urls:
+                try:
+                    r = requests.get(base_url, params=params, headers=req_h, timeout=12)
+                    if r.status_code != 200:
+                        last_err = f"HTTP {r.status_code} | {r.url}"
+                        print(f"[try_on look_model] {last_err} | {r.text[:200]}")
+                        continue
+                    j = r.json()
+                    for v in (j.get("denormalized") or {}).values():
+                        if isinstance(v, dict) and v.get("data", {}).get("asset_url"):
+                            got_pids = extract_look_pids(j)
+                            cand = {"ok": True, "asset_url": v["data"]["asset_url"], "pids": got_pids}
+                            missing_lm = [p for p in add_pids if got_pids and p not in got_pids]
+                            if not missing_lm or req_h is fb_hdrs:
+                                return cand
+                            best_res = cand
+                            break
+                    if best_res is not None:
+                        break
+                except Exception as e:
+                    last_err = str(e)
+        if best_res is not None:
+            return best_res
         return {"ok": False, "error": last_err}
 
     def fetch_product_3d_sync(self, pid: str) -> dict:
@@ -1239,10 +1288,20 @@ class ImvuClient:
         if not pids:
             return {"ok": False, "error": "Некорректный ID."}
         pid = pids[0]
-        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        base_extra = {"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"}
+        hdrs = self.headers(base_extra)
+        use_hdrs = hdrs
         p_url = f"https://api.imvu.com/product/product-{pid}"
         try:
-            r = requests.get(p_url, headers=hdrs, timeout=12)
+            r = requests.get(p_url, headers=use_hdrs, timeout=12)
+            if r.status_code != 200:
+                fb_hdrs = self._ap_fallback_headers(base_extra)
+                if fb_hdrs:
+                    r_fb = requests.get(p_url, headers=fb_hdrs, timeout=12)
+                    if r_fb.status_code == 200:
+                        print(f"[product3d AP fallback] #{pid} OK via donor (HTTP {r.status_code}->200)", flush=True)
+                        r = r_fb
+                        use_hdrs = fb_hdrs
             if r.status_code != 200:
                 print(f"[product3d] HTTP {r.status_code} | {p_url} | {r.text[:160]}")
                 return {"ok": False, "status": r.status_code, "error": f"Товар #{pid}: HTTP {r.status_code}"}
@@ -1264,7 +1323,11 @@ class ImvuClient:
                 kind = "furniture"
 
             if kind == "room" and not asset_url and scene_url:
-                rs = requests.get(scene_url, headers=hdrs, timeout=10)
+                rs = requests.get(scene_url, headers=use_hdrs, timeout=10)
+                if rs.status_code != 200 and use_hdrs is hdrs:
+                    fb_hdrs = self._ap_fallback_headers(base_extra)
+                    if fb_hdrs:
+                        rs = requests.get(scene_url, headers=fb_hdrs, timeout=10)
                 if rs.status_code == 200:
                     asset_url = rs.json().get("denormalized", {}).get(scene_url, {}).get("data", {}).get("room_asset_url", "") or asset_url
 
@@ -1287,10 +1350,15 @@ class ImvuClient:
         info = {"pid": pid, "name": f"#{pid}", "image": ""}
         if not self.config:
             return info
-        hdrs = self.headers({"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"})
+        base_extra = {"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"}
+        hdrs = self.headers(base_extra)
         p_url = f"https://api.imvu.com/product/product-{pid}"
         try:
             r = requests.get(p_url, headers=hdrs, timeout=8)
+            if r.status_code != 200:
+                fb_hdrs = self._ap_fallback_headers(base_extra)
+                if fb_hdrs:
+                    r = requests.get(p_url, headers=fb_hdrs, timeout=8)
             if r.status_code == 200:
                 j = r.json()
                 denorm = j.get("denormalized", {})
