@@ -3290,7 +3290,9 @@ WEB_HTML = r"""<!DOCTYPE html>
     NS: null, running: false, starting: false, sceneEstablished: false,
     showSeats: true, editMode: false, selectedFid: "", gizmoMode: "PREVIEW",
     stepIdx: 1, unitScale: 1, furniTransforms: {}, furniParents: {}, _selfModifying: false,
-    scale: 1, lastSceneData: null, customRoom: false, pendingRoomSync: null, _applyingRemote: false,
+    scale: 1, lastSceneData: null, customRoom: false, currentRoomAssetUrl: "", pendingRoomSync: null, _applyingRemote: false,
+    _clientId: "c-" + Math.random().toString(36).slice(2, 10) + "-" + Date.now().toString(36),
+    _pendingFurniTransforms: {}, _queuedRemoteDeltas: [], _editorSyncTimer: null, _editorSyncHashes: {},
     roomFurnis: [], localFurnis: [], furniSeq: 0,
     inhabited: {}, inhabitedAsset: {}, labelNodes: {}, _spawnTimer: null,
     canvas: null, gl: null, net: null, pTimer: null, fTimer: null,
@@ -3449,6 +3451,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     },
 
     _establish(spec, avatarLights) {
+      this.currentRoomAssetUrl = (spec && spec.roomAssetUrl) || "";
       const NS = this.NS, isMob = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
       const pCfg = new NS.PolicyConfig().deleteLater();
       pCfg.setQualityDesktopHigh();
@@ -3464,6 +3467,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 
       clearTimeout(this._progTimer); this._progTimer = null;
       clearTimeout(this._progHardTimer); this._progHardTimer = null;
+      this._stopEditorSync(false);
       clearTimeout(this._progHardTimer); this._progHardTimer = null;
       this._ncErrLogged = 0;
       let progDone = false;
@@ -3506,7 +3510,12 @@ WEB_HTML = r"""<!DOCTYPE html>
         try {
           this.applyRoomSyncSnapshot(snap);
         } catch (err) {
-          appendChat({ ts: "--:--", kind: "error", text: "Sync err: " + (err?.message || err) });
+          appendChat({ ts: "--:--", kind: "error", text: "Sync err: " + (err?.message || err) }
+        if (this._queuedRemoteDeltas && this._queuedRemoteDeltas.length) {
+          const qd = this._queuedRemoteDeltas.splice(0);
+          for (const d of qd) { try { this.handleRemoteSync(d); } catch {} }
+        }
+        if (this.editMode) this._captureEditorBaseline(););
         }
         if (!this._progTimer) this._progTimer = setTimeout(finishProg, 1500);
       };
@@ -3698,30 +3707,44 @@ WEB_HTML = r"""<!DOCTYPE html>
       return st;
     },
 
-    _callModify(fid, pFid, pFan, q, st, mode) {
+    _callModify(fid, pFid, pFan, q, st, mode, newPFid, newPFan) {
       const w = mode.endsWith("_w1") ? 1 : 0;
       const off = [st.x, st.y, st.z, w];
+      const npFid = newPFid !== undefined ? newPFid : pFid;
+      const npFan = newPFan !== undefined ? newPFan : pFan;
       if (mode.startsWith("offset_quat")) {
-        this.policy.modifyFurnitureItem("UNDO/REDO", fid, pFid, pFan, pFid, pFan, off, q, st.scale);
+        this.policy.modifyFurnitureItem("UNDO/REDO", fid, pFid, pFan, npFid, npFan, off, q, st.scale);
       } else {
-        this.policy.modifyFurnitureItem("UNDO/REDO", fid, pFid, pFan, pFid, pFan, q, off, st.scale);
+        this.policy.modifyFurnitureItem("UNDO/REDO", fid, pFid, pFan, npFid, npFan, q, off, st.scale);
       }
     },
 
     _applyFurniTransform(fid, broadcast = true) {
       if (!fid || !this.policy) return;
       const st = this._readFurniTransform(fid);
-      let pFid = "", pFan = this.furniParents[fid] || "";
+      let curPFid = "", curPFan = "";
       try {
         const p = this.policy.getParentFurnitureAttachmentNode?.(fid);
-        if (p && p.fan) {
-          pFid = String(p.fid || "");
-          pFan = String(p.fan || "");
-          this.furniParents[fid] = pFan;
+        if (p) {
+          curPFid = String(p.fid || "");
+          curPFan = String(p.fan || "");
         }
         p?.delete?.();
       } catch {}
-      if (!pFan) pFan = "furniture.Floor.01";
+      if (!curPFan) {
+        try { curPFan = String(this.policy.getFurnitureNodeId?.(fid) || ""); } catch {}
+      }
+      let oldPFid = curPFid;
+      let oldPFan = curPFan || this.furniParents[fid] || st.pFan || "furniture.Floor.01";
+      let newPFid = oldPFid;
+      let newPFan = oldPFan;
+      if (broadcast === false && (st.pFan || st.pFid !== undefined)) {
+        if (st.pFid !== undefined && st.pFid !== null) newPFid = String(st.pFid);
+        if (st.pFan) newPFan = String(st.pFan);
+      }
+      this.furniParents[fid] = newPFan;
+      st.pFid = newPFid;
+      st.pFan = newPFan;
       const q = [Number(st.pitch) || 0, Number(st.yaw) || 0, Number(st.roll) || 0, Number(st.rotOrder) || 0];
       this._selfModifying = true;
       try {
@@ -3732,7 +3755,7 @@ WEB_HTML = r"""<!DOCTYPE html>
           let bestMode = "offset_quat", bestErr = 1e9, worstErr = 0;
           for (const m of modes) {
             try {
-              this._callModify(fid, pFid, pFan, q, st, m);
+              this._callModify(fid, oldPFid, oldPFan, q, st, m, newPFid, newPFan);
               const curOff = this._readVec3(this.policy.getFurnitureOffset(fid));
               const err = dist(curOff, target);
               if (err < bestErr) { bestErr = err; bestMode = m; }
@@ -3740,17 +3763,18 @@ WEB_HTML = r"""<!DOCTYPE html>
             } catch {}
           }
           if (worstErr - bestErr > 1e-4) this._modMode = bestMode;
-          this._callModify(fid, pFid, pFan, q, st, this._modMode || bestMode);
+          this._callModify(fid, oldPFid, oldPFan, q, st, this._modMode || bestMode, newPFid, newPFan);
         } else {
-          this._callModify(fid, pFid, pFan, q, st, this._modMode || "offset_quat");
+          this._callModify(fid, oldPFid, oldPFan, q, st, this._modMode || "offset_quat", newPFid, newPFan);
         }
       } catch (e) {
         appendChat({ ts: "--:--", kind: "error", text: "Редактор: " + e.message });
       } finally {
         this._selfModifying = false;
       }
+      this._editorSyncHashes[fid] = this._furniStateSig(st);
       this._renderEditCoords();
-      if (broadcast !== false) this.syncDelta({ kind: 'furni_modify', fid, transform: { ...st, pFid, pFan } });
+      if (broadcast !== false) this.syncDelta({ kind: 'furni_modify', fid, transform: { ...st, pFid: newPFid, pFan: newPFan } });
     },
 
     nudgeSelected(axis, dir) {
@@ -3791,6 +3815,144 @@ WEB_HTML = r"""<!DOCTYPE html>
       el.textContent = `X:${st.x.toFixed(dec)} Y:${st.y.toFixed(dec)} Z:${st.z.toFixed(dec)} ↻${deg}° ×${st.scale.toFixed(2)}`;
     },
 
+    _getAllFurniIds() {
+      const ids = new Set();
+      if (this.policy?.getFurnitureIds) {
+        let vec = null;
+        try {
+          vec = this.policy.getFurnitureIds();
+          if (Array.isArray(vec)) {
+            for (const id of vec) { if (id && String(id) !== "0") ids.add(String(id)); }
+          } else if (vec && typeof vec.size === "function" && typeof vec.get === "function") {
+            const n = vec.size();
+            for (let i = 0; i < n; i++) {
+              const id = String(vec.get(i) || "");
+              if (id && id !== "0") ids.add(id);
+            }
+          }
+        } catch {} finally { try { vec?.delete?.(); } catch {} }
+      }
+      for (const f of (this.roomFurnis || [])) { if (f?.fid) ids.add(String(f.fid)); }
+      for (const fid of (this.localFurnis || [])) { if (fid) ids.add(String(fid)); }
+      return Array.from(ids);
+    },
+
+    _readLiveFurniState(fid) {
+      if (!fid || !this.policy) return null;
+      let rawOff = null, off = null;
+      try {
+        rawOff = this.policy.getFurnitureOffset?.(fid);
+        off = this._readVec3(rawOff);
+      } catch { return null; } finally { try { rawOff?.delete?.(); } catch {} }
+      if (!off) return null;
+
+      let yaw = 0, pitch = 0, roll = 0, rotOrder = 0;
+      let rawYpr = null;
+      try {
+        rawYpr = this.policy.getFurnitureYawPitchRoll?.(fid);
+        if (Array.isArray(rawYpr) || ArrayBuffer.isView(rawYpr)) {
+          pitch = Number(rawYpr[0]) || 0;
+          yaw = Number(rawYpr[1]) || 0;
+          roll = Number(rawYpr[2]) || 0;
+          if (rawYpr.length > 3 && Number.isFinite(Number(rawYpr[3]))) rotOrder = Number(rawYpr[3]);
+        } else if (rawYpr && typeof rawYpr === "object") {
+          if ("radX" in rawYpr || "radY" in rawYpr || "radZ" in rawYpr) {
+            pitch = Number(rawYpr.radX) || 0;
+            yaw = Number(rawYpr.radY) || 0;
+            roll = Number(rawYpr.radZ) || 0;
+            if ("orderAsFloat" in rawYpr && Number.isFinite(Number(rawYpr.orderAsFloat))) rotOrder = Number(rawYpr.orderAsFloat);
+          } else if ("yaw" in rawYpr || "pitch" in rawYpr || "roll" in rawYpr) {
+            yaw = Number(rawYpr.yaw) || 0;
+            pitch = Number(rawYpr.pitch) || 0;
+            roll = Number(rawYpr.roll) || 0;
+          }
+        }
+      } catch {} finally { try { rawYpr?.delete?.(); } catch {} }
+      if (Math.max(Math.abs(yaw), Math.abs(pitch), Math.abs(roll)) > 6.5) {
+        const k = Math.PI / 180;
+        yaw *= k; pitch *= k; roll *= k;
+      }
+
+      let scale = 1;
+      try {
+        const sc = this.policy.getFurnitureScale?.(fid);
+        if (typeof sc === "number" && Number.isFinite(sc) && sc > 0) scale = sc;
+      } catch {}
+
+      let pFid = "", pFan = "";
+      try {
+        const p = this.policy.getParentFurnitureAttachmentNode?.(fid);
+        if (p) {
+          pFid = String(p.fid || "");
+          pFan = String(p.fan || "");
+        }
+        p?.delete?.();
+      } catch {}
+      if (!pFan) {
+        try { pFan = String(this.policy.getFurnitureNodeId?.(fid) || ""); } catch {}
+      }
+      if (!pFan) pFan = this.furniParents[fid] || "furniture.Floor.01";
+
+      return { x: off[0], y: off[1], z: off[2], yaw, pitch, roll, rotOrder, scale, pFid, pFan };
+    },
+
+    _furniStateSig(st) {
+      if (!st) return "";
+      const r = v => Math.round((Number(v) || 0) * 10000);
+      return `${r(st.x)}|${r(st.y)}|${r(st.z)}|${r(st.yaw)}|${r(st.pitch)}|${r(st.roll)}|${r(st.rotOrder)}|${r(st.scale)}|${st.pFid || ""}|${st.pFan || ""}`;
+    },
+
+    _captureEditorBaseline() {
+      if (!this.running || !this.sceneEstablished || !this.policy) return;
+      const hashes = {};
+      for (const fid of this._getAllFurniIds()) {
+        const live = this._readLiveFurniState(fid);
+        if (live) hashes[fid] = this._furniStateSig(live);
+      }
+      this._editorSyncHashes = hashes;
+    },
+
+    _syncEditorChangesNow() {
+      if (!this.running || !this.sceneEstablished || !this.policy || this._applyingRemote || this._selfModifying) return;
+      const changed = {};
+      let count = 0;
+      for (const fid of this._getAllFurniIds()) {
+        const live = this._readLiveFurniState(fid);
+        if (!live) continue;
+        const sig = this._furniStateSig(live);
+        if (this._editorSyncHashes[fid] === undefined) {
+          this._editorSyncHashes[fid] = sig;
+          continue;
+        }
+        if (sig !== this._editorSyncHashes[fid]) {
+          this._editorSyncHashes[fid] = sig;
+          this.furniTransforms[fid] = { ...live };
+          if (live.pFan) this.furniParents[fid] = live.pFan;
+          changed[fid] = live;
+          count++;
+        }
+      }
+      if (count > 0) {
+        if (this.selectedFid && changed[this.selectedFid]) this._renderEditCoords();
+        this.syncDelta({ kind: "furni_batch_modify", transforms: changed });
+      }
+    },
+
+    _startEditorSync() {
+      clearInterval(this._editorSyncTimer);
+      this._editorSyncTimer = null;
+      this._captureEditorBaseline();
+      this._editorSyncTimer = setInterval(() => {
+        if (this.editMode) this._syncEditorChangesNow();
+      }, 2000);
+    },
+
+    _stopEditorSync(flush = true) {
+      if (flush) this._syncEditorChangesNow();
+      clearInterval(this._editorSyncTimer);
+      this._editorSyncTimer = null;
+    },
+
     toggleEditMode() {
       if (!this.running || !this.policy || !this.NS) return;
       this.editMode = !this.editMode;
@@ -3803,7 +3965,9 @@ WEB_HTML = r"""<!DOCTYPE html>
             this.selectedFid = this.roomFurnis[0].fid;
           }
           this.setGizmo(this.gizmoMode || "PREVIEW");
+          this._startEditorSync();
         } else {
+          this._stopEditorSync(true);
           this.policy.setEditBehaviorMode(this.NS.BehaviorMode.PREVIEW);
           this.policy.setGizmoMode?.(this.NS.GizmoMode.DISABLED);
           this.policy.setSeatSelectorsEnabled(this.showSeats);
@@ -3900,17 +4064,35 @@ WEB_HTML = r"""<!DOCTYPE html>
     },
 
     addLocalFurniture(prod, forcedFid = '', forcedNode = '', broadcast = true) {
-      if (!this.policy || !this.NS) return;
-      const fid = forcedFid || ("loc-f-" + (++this.furniSeq));
+      if (!this.policy || !this.NS || !prod || !prod.asset_url) return;
+      const fid = String(forcedFid || ("loc-f-" + this._clientId.slice(2, 6) + "-" + (++this.furniSeq) + "-" + Date.now().toString(36).slice(-4)));
+      if (this.localFurnis.includes(fid)) return;
       let node = "";
-      try { node = this.policy.getNearestTargetFurnitureNodeIdWithoutAsset(prod.asset_url) || ""; } catch {}
-      if (forcedNode) node = forcedNode;
+      if (forcedNode) {
+        node = String(forcedNode);
+      } else {
+        try { node = this.policy.getNearestTargetFurnitureNodeIdWithoutAsset(prod.asset_url) || ""; } catch {}
+      }
       if (!node) node = "furniture.Floor.01";
       this.furniParents[fid] = node;
-      this.furniTransforms[fid] = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, scale: 1 };
+      this.furniTransforms[fid] = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, rotOrder: 0, scale: 1, pFid: "", pFan: node };
       const comp = this.NS.AsyncCompletion.implement({
         onSuccess: () => {
-          this.selectedFid = fid;
+          const pend = this._pendingFurniTransforms[fid];
+          if (pend) {
+            delete this._pendingFurniTransforms[fid];
+            const prevRem = this._applyingRemote;
+            this._applyingRemote = true;
+            try {
+              this.furniTransforms[fid] = { ...pend };
+              if (pend.pFan) this.furniParents[fid] = pend.pFan;
+              this._applyFurniTransform(fid, false);
+            } catch {} finally { this._applyingRemote = prevRem; }
+          } else {
+            const live = this._readLiveFurniState(fid);
+            if (live) this._editorSyncHashes[fid] = this._furniStateSig(live);
+          }
+          if (broadcast !== false) this.selectedFid = fid;
           this.rebuildFurniSelect();
           if (this.editMode) this._updateEditBar();
         },
@@ -3918,10 +4100,23 @@ WEB_HTML = r"""<!DOCTYPE html>
       }).deleteLater();
       this.policy.addFurnitureItem(prod.asset_url, fid, "", node, Number(prod.category_id || 0), null, false, false, true, true, comp);
       this.localFurnis.push(fid);
-      this.roomFurnis.unshift({ fid, label: prod.name || ("#" + prod.pid), isPose: true });
-      this.selectedFid = fid;
+      this.roomFurnis.unshift({ fid, label: prod.name || ("#" + (prod.pid || fid)), isPose: true });
+      if (broadcast !== false) this.selectedFid = fid;
       this.rebuildFurniSelect();
       if (this.editMode) this._updateEditBar();
+      if (broadcast !== false) {
+        this.syncDelta({
+          kind: "furni_add",
+          fid,
+          node,
+          prod: {
+            pid: String(prod.pid || ""),
+            name: String(prod.name || ""),
+            asset_url: String(prod.asset_url || ""),
+            category_id: Number(prod.category_id || 0),
+          },
+        });
+      }
     },
 
     clearLocalFurniture() {
@@ -3931,6 +4126,10 @@ WEB_HTML = r"""<!DOCTYPE html>
           const cb = this.NS.AsyncResultParticipantOnSeatList.implement({ onSuccess:()=>{}, onFailure:()=>{} }).deleteLater();
           this.policy.removeFurnitureItem(fid, cb);
         } catch {}
+        delete this.furniTransforms[fid];
+        delete this.furniParents[fid];
+        delete this._pendingFurniTransforms[fid];
+        delete this._editorSyncHashes[fid];
       }
       this.roomFurnis = this.roomFurnis.filter(x => !this.localFurnis.includes(x.fid));
       const oldFids = [...this.localFurnis];
@@ -3940,10 +4139,13 @@ WEB_HTML = r"""<!DOCTYPE html>
     },
 
     swapRoomShell(roomAssetUrl, label) {
-      if (!this.lastSceneData || !this.policy) return;
+      if (!this.lastSceneData || !this.policy || !roomAssetUrl) return;
       clearTimeout(this._spawnTimer); this._spawnTimer = null;
       this.sceneEstablished = false; this.inhabited = {}; this.inhabitedAsset = {};
       this.localFurnis = []; this.roomFurnis = []; this.customRoom = true;
+      this.currentRoomAssetUrl = roomAssetUrl;
+      this.furniTransforms = {}; this.furniParents = {};
+      this._pendingFurniTransforms = {}; this._editorSyncHashes = {};
       this.rebuildFurniSelect();
       const spec = { ...this.lastSceneData.scene_spec, roomAssetUrl, furnitureSpecs: [], participantSpecs: [] };
       this._establish(spec, this.lastSceneData.avatar_lights);
@@ -3955,6 +4157,9 @@ WEB_HTML = r"""<!DOCTYPE html>
       clearTimeout(this._spawnTimer); this._spawnTimer = null;
       this.sceneEstablished = false; this.inhabited = {}; this.inhabitedAsset = {};
       this.localFurnis = []; this.customRoom = false;
+      this.currentRoomAssetUrl = this.lastSceneData.scene_spec.roomAssetUrl || "";
+      this.furniTransforms = {}; this.furniParents = {};
+      this._pendingFurniTransforms = {}; this._editorSyncHashes = {};
       this.roomFurnis = (this.lastSceneData.scene_spec.furnitureSpecs || []).map(s => ({
         fid: String(s.instanceId),
         label: (s.isPoseProduct ? "Поза #" : "Мебель #") + s.instanceId,
@@ -3972,7 +4177,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       fetch("/api/room_sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ room_id: String(rid), delta }),
+        body: JSON.stringify({ room_id: String(rid), client_id: this._clientId, delta }),
       }).catch(() => {});
     },
 
@@ -3986,26 +4191,47 @@ WEB_HTML = r"""<!DOCTYPE html>
       this.localFurnis = this.localFurnis.filter(x => String(x) !== String(fid));
       delete this.furniTransforms[fid];
       delete this.furniParents[fid];
+      delete this._pendingFurniTransforms[fid];
+      delete this._editorSyncHashes[fid];
       if (this.selectedFid === String(fid)) this.selectedFid = "";
       this.rebuildFurniSelect();
       if (this.editMode) this._updateEditBar();
+    },
+
+    _applyRemoteFurniTransform(fid, trData, deferIfMissing = false) {
+      if (!fid || !trData || typeof trData !== "object") return;
+      const st = {
+        x: Number(trData.x || 0), y: Number(trData.y || 0), z: Number(trData.z || 0),
+        yaw: Number(trData.yaw || 0), pitch: Number(trData.pitch || 0), roll: Number(trData.roll || 0),
+        rotOrder: Number(trData.rotOrder || 0),
+        scale: Number(trData.scale || 1),
+        pFid: trData.pFid !== undefined && trData.pFid !== null ? String(trData.pFid) : "",
+        pFan: trData.pFan ? String(trData.pFan) : (this.furniParents[fid] || "furniture.Floor.01"),
+      };
+      this.furniTransforms[fid] = st;
+      if (st.pFan) this.furniParents[fid] = st.pFan;
+      const existsNow = !deferIfMissing && !!this._readLiveFurniState(fid);
+      if (!existsNow) {
+        this._pendingFurniTransforms[fid] = { ...st };
+      }
+      try { this._applyFurniTransform(fid, false); } catch {}
+      this._editorSyncHashes[fid] = this._furniStateSig(st);
     },
 
     applyRoomSyncSnapshot(snap) {
       if (!snap || typeof snap !== "object" || !this.running || !this.policy) return;
       this._applyingRemote = true;
       try {
-        if (snap.room_shell && snap.room_shell.asset_url && !this.customRoom) {
-          const curUrl = this.lastSceneData?.scene_spec?.roomAssetUrl || "";
-          if (curUrl !== snap.room_shell.asset_url) {
-            this.pendingRoomSync = { ...snap, room_shell: null };
-            this.swapRoomShell(snap.room_shell.asset_url, snap.room_shell.name || "");
-            return;
-          }
+        const curUrl = this.currentRoomAssetUrl || this.lastSceneData?.scene_spec?.roomAssetUrl || "";
+        if (snap.room_shell && snap.room_shell.asset_url && curUrl !== snap.room_shell.asset_url) {
+          this.pendingRoomSync = { ...snap, room_shell: null };
+          this.swapRoomShell(snap.room_shell.asset_url, snap.room_shell.name || "");
+          return;
         }
         if (Array.isArray(snap.furni_removed)) {
           for (const fid of snap.furni_removed) this._removeFurniRemote(fid);
         }
+        const newlyAdded = new Set();
         if (Array.isArray(snap.furni_added)) {
           for (const item of snap.furni_added) {
             if (!item) continue;
@@ -4017,19 +4243,15 @@ WEB_HTML = r"""<!DOCTYPE html>
               asset_url: item.asset_url || "",
               category_id: item.category_id || 0,
             };
-            if (prod.asset_url) this.addLocalFurniture(prod, fid, item.node || "", false);
+            if (prod.asset_url) {
+              if (fid) newlyAdded.add(fid);
+              this.addLocalFurniture(prod, fid, item.node || "", false);
+            }
           }
         }
         if (snap.furni_modified && typeof snap.furni_modified === "object") {
           for (const [fid, trData] of Object.entries(snap.furni_modified)) {
-            if (!trData || typeof trData !== "object") continue;
-            this.furniTransforms[fid] = {
-              x: Number(trData.x || 0), y: Number(trData.y || 0), z: Number(trData.z || 0),
-              yaw: Number(trData.yaw || 0), pitch: Number(trData.pitch || 0), roll: Number(trData.roll || 0),
-              scale: Number(trData.scale || 1),
-            };
-            if (trData.pFan) this.furniParents[fid] = trData.pFan;
-            try { this._applyFurniTransform(fid, false); } catch {}
+            this._applyRemoteFurniTransform(fid, trData, newlyAdded.has(String(fid)));
           }
         }
         if (snap.avatar_looks && typeof snap.avatar_looks === "object") {
@@ -4060,17 +4282,26 @@ WEB_HTML = r"""<!DOCTYPE html>
 
     handleRemoteSync(delta) {
       if (!delta || typeof delta !== "object" || !this.running || !this.policy) return;
+      const k = delta.kind;
+      if (!this.sceneEstablished && k !== "room_shell" && k !== "room_shell_reset") {
+        this._queuedRemoteDeltas.push(delta);
+        return;
+      }
       this._applyingRemote = true;
       try {
-        const k = delta.kind;
         if (k === "avatar_look" && delta.uid && delta.asset_url) {
           const uid = String(delta.uid);
           customLooks[uid] = delta.asset_url;
           if (Array.isArray(delta.pids)) activePids[uid] = delta.pids;
           if (participants[uid]) this.upsertAvatar(participants[uid], false, delta.asset_url);
+        } else if (k === "avatar_look_reset" && delta.uid) {
+          const uid = String(delta.uid);
+          delete customLooks[uid];
+          delete activePids[uid];
+          if (participants[uid]) this.upsertAvatar(participants[uid], false);
         } else if (k === "trigger" && delta.uid && delta.trigger) {
           this.playTrigger(String(delta.uid), String(delta.trigger));
-        } else if (k === "seat" && delta.uid) {
+        } else if ((k === "seat" || k === "seat_change") && delta.uid) {
           const uid = String(delta.uid);
           if (participants[uid]) {
             participants[uid].seat_furni_id = String(delta.seat_furni_id ?? delta.fid ?? "0");
@@ -4090,22 +4321,20 @@ WEB_HTML = r"""<!DOCTYPE html>
             if (prod.asset_url) this.addLocalFurniture(prod, fid, delta.node || "", false);
           }
         } else if (k === "furni_modify" && delta.fid && delta.transform) {
-          const fid = String(delta.fid);
-          const trData = delta.transform;
-          this.furniTransforms[fid] = {
-            x: Number(trData.x || 0), y: Number(trData.y || 0), z: Number(trData.z || 0),
-            yaw: Number(trData.yaw || 0), pitch: Number(trData.pitch || 0), roll: Number(trData.roll || 0),
-            scale: Number(trData.scale || 1),
-          };
-          if (trData.pFan) this.furniParents[fid] = trData.pFan;
-          try { this._applyFurniTransform(fid, false); } catch {}
+          this._applyRemoteFurniTransform(String(delta.fid), delta.transform, false);
+        } else if (k === "furni_batch_modify" && delta.transforms && typeof delta.transforms === "object") {
+          for (const [fid, trData] of Object.entries(delta.transforms)) {
+            this._applyRemoteFurniTransform(String(fid), trData, false);
+          }
         } else if (k === "furni_remove" && delta.fid) {
           this._removeFurniRemote(String(delta.fid));
         } else if (k === "furni_clear_local" && Array.isArray(delta.fids)) {
           for (const fid of delta.fids) this._removeFurniRemote(String(fid));
         } else if (k === "room_shell" && delta.asset_url) {
+          this._queuedRemoteDeltas = [];
           this.swapRoomShell(delta.asset_url, delta.name || "");
         } else if (k === "room_shell_reset") {
+          this._queuedRemoteDeltas = [];
           this.restoreOriginalRoom();
         }
       } finally {
@@ -5059,7 +5288,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     applyState(!!st.connected, st.room_id);
 
     if (eventSource) { try { eventSource.close(); } catch {} }
-    const es = new EventSource("/api/events");
+    const es = new EventSource("/api/events?cid=" + encodeURIComponent(viewer3D._clientId));
     eventSource = es;
     es.addEventListener("chat", e => appendChat(JSON.parse(e.data)));
     es.addEventListener("state", e => { const d = JSON.parse(e.data); applyState(!!d.connected, d.room_id); });
@@ -5167,8 +5396,15 @@ class RoomSyncHub:
         self._lock = threading.Lock()
         self._rooms: dict[str, dict] = {}
 
-    def _get_room(self, room_id: str) -> dict:
+    @staticmethod
+    def _norm_rid(room_id: str) -> str:
         rid = str(room_id or "").strip()
+        if rid.startswith("room-"):
+            rid = rid[5:]
+        return rid
+
+    def _get_room(self, room_id: str) -> dict:
+        rid = self._norm_rid(room_id)
         rec = self._rooms.get(rid)
         if rec is None:
             rec = {
@@ -5179,14 +5415,14 @@ class RoomSyncHub:
                 "avatar_looks": {},
                 "seat_assignments": {},
                 "last_triggers": {},
-                "subs": set(),  # (session_id, Queue)
+                "subs": set(),  # (client_id, Queue)
             }
             self._rooms[rid] = rec
         return rec
 
     def subscribe(self, room_id: str, session_id: str) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=200)
-        rid = str(room_id or "").strip()
+        rid = self._norm_rid(room_id)
         if not rid:
             return q
         with self._lock:
@@ -5195,7 +5431,7 @@ class RoomSyncHub:
         return q
 
     def unsubscribe(self, room_id: str, session_id: str, q: queue.Queue):
-        rid = str(room_id or "").strip()
+        rid = self._norm_rid(room_id)
         if not rid:
             return
         with self._lock:
@@ -5207,7 +5443,7 @@ class RoomSyncHub:
                 self._rooms.pop(rid, None)
 
     def snapshot(self, room_id: str) -> dict:
-        rid = str(room_id or "").strip()
+        rid = self._norm_rid(room_id)
         if not rid:
             return {"ok": True, "room_id": "", "deltas": []}
         with self._lock:
@@ -5237,7 +5473,7 @@ class RoomSyncHub:
             }
 
     def publish(self, room_id: str, sender_session_id: str, delta: dict) -> dict:
-        rid = str(room_id or "").strip()
+        rid = self._norm_rid(room_id)
         if not rid or not isinstance(delta, dict):
             return {"ok": False, "error": "No room"}
         kind = str(delta.get("kind") or "")
@@ -5293,10 +5529,30 @@ class RoomSyncHub:
                         "yaw": _safe_float(tr.get("yaw", 0.0)),
                         "pitch": _safe_float(tr.get("pitch", 0.0)),
                         "roll": _safe_float(tr.get("roll", 0.0)),
+                        "rotOrder": _safe_float(tr.get("rotOrder", 0.0)),
                         "scale": _safe_float(tr.get("scale", 1.0), 1.0),
                         "pFid": str(tr.get("pFid") or ""),
                         "pFan": str(tr.get("pFan") or "furniture.Floor.01"),
                     }
+            elif kind == "furni_batch_modify":
+                transforms = delta.get("transforms") or {}
+                if isinstance(transforms, dict):
+                    for raw_fid, tr in transforms.items():
+                        fid = str(raw_fid or "")
+                        if not fid or not isinstance(tr, dict):
+                            continue
+                        rec["furni_modified"][fid] = {
+                            "x": _safe_float(tr.get("x", 0.0)),
+                            "y": _safe_float(tr.get("y", 0.0)),
+                            "z": _safe_float(tr.get("z", 0.0)),
+                            "yaw": _safe_float(tr.get("yaw", 0.0)),
+                            "pitch": _safe_float(tr.get("pitch", 0.0)),
+                            "roll": _safe_float(tr.get("roll", 0.0)),
+                            "rotOrder": _safe_float(tr.get("rotOrder", 0.0)),
+                            "scale": _safe_float(tr.get("scale", 1.0), 1.0),
+                            "pFid": str(tr.get("pFid") or ""),
+                            "pFan": str(tr.get("pFan") or "furniture.Floor.01"),
+                        }
             elif kind == "avatar_look":
                 uid = str(delta.get("uid") or "")
                 if uid:
@@ -5308,7 +5564,7 @@ class RoomSyncHub:
                 uid = str(delta.get("uid") or "")
                 if uid:
                     rec["avatar_looks"].pop(uid, None)
-            elif kind == "seat_change":
+            elif kind in ("seat", "seat_change"):
                 uid = str(delta.get("uid") or "")
                 if uid:
                     rec["seat_assignments"][uid] = {
@@ -5578,36 +5834,45 @@ def run_server(port: int = DEFAULT_PORT):
                     self.end_headers()
                 except OSError:
                     return
+                qs_ev = parse_qs(parsed.query)
+                sync_cid = (qs_ev.get("cid") or [""])[0].strip() or sess.owner_id
                 q = sess.state.subscribe()
                 sub_room = sess.state.room_id
-                rq = room_hub.subscribe(sub_room, sess.owner_id) if sub_room else None
+                rq = room_hub.subscribe(sub_room, sync_cid) if sub_room else None
+                last_ping = time.monotonic()
                 try:
                     self.wfile.write(b": ok\n\n")
                     self.wfile.flush()
                     while True:
                         if sess.state.room_id != sub_room:
                             if rq is not None:
-                                room_hub.unsubscribe(sub_room, sess.owner_id, rq)
+                                room_hub.unsubscribe(sub_room, sync_cid, rq)
                                 rq = None
                             sub_room = sess.state.room_id
                             if sub_room:
-                                rq = room_hub.subscribe(sub_room, sess.owner_id)
+                                rq = room_hub.subscribe(sub_room, sync_cid)
                         item = None
-                        try:
-                            item = q.get(timeout=0.4)
-                        except queue.Empty:
-                            if rq is not None:
-                                try:
-                                    item = rq.get_nowait()
-                                except queue.Empty:
-                                    item = None
+                        if rq is not None:
+                            try:
+                                item = rq.get_nowait()
+                            except queue.Empty:
+                                item = None
                         if item is None:
-                            if time.monotonic() % 15 < 0.4:
+                            try:
+                                item = q.get(timeout=0.2)
+                            except queue.Empty:
+                                if rq is not None:
+                                    try:
+                                        item = rq.get_nowait()
+                                    except queue.Empty:
+                                        item = None
+                        if item is None:
+                            now_m = time.monotonic()
+                            if now_m - last_ping >= 15.0:
+                                last_ping = now_m
                                 self.wfile.write(b": ping\n\n")
                                 self.wfile.flush()
                             continue
-                        if item is None:
-                            break
                         ev, payload = item
                         self.wfile.write(f"event: {ev}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
                         self.wfile.flush()
@@ -5615,7 +5880,7 @@ def run_server(port: int = DEFAULT_PORT):
                     pass
                 finally:
                     if rq is not None:
-                        room_hub.unsubscribe(sub_room, sess.owner_id, rq)
+                        room_hub.unsubscribe(sub_room, sync_cid, rq)
                     sess.state.unsubscribe(q)
             else:
                 self._send(404, "text/plain", b"Not Found")
@@ -5714,7 +5979,8 @@ def run_server(port: int = DEFAULT_PORT):
             elif path == "/api/room_sync":
                 rid = sess.state.room_id or str(data.get("room_id") or "")
                 delta = data.get("delta") if isinstance(data.get("delta"), dict) else data
-                self._send_json(room_hub.publish(rid, sess.owner_id, delta))
+                sync_cid = str(data.get("client_id") or "").strip() or sess.owner_id
+                self._send_json(room_hub.publish(rid, sync_cid, delta))
             elif path == "/api/tryon":
                 add_pids = parse_product_ids(" ".join(str(x) for x in (data.get("add") or [])))
                 rem_pids = parse_product_ids(" ".join(str(x) for x in (data.get("remove") or [])))
