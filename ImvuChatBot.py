@@ -1279,24 +1279,19 @@ class ImvuClient:
                 print(f"[try_on /look/] error: {e}")
                 return "", [], 0
 
-        # 1. Прямая сборка точного состава через GET /look/<pids> (с автофолбэком на AP-донора)
+        # 1. Прямая сборка точного состава через GET /look/<pids> (AP-донор в приоритете, чтобы IMVU не вырезал AP)
         if replace and (look_url or add_pids):
             clean_url = (
                 look_url if (look_url and "api.imvu.com/look/" in look_url)
                 else f"https://api.imvu.com/look/{','.join(add_pids)}"
             )
-            asset_url, extracted, code = _fetch_look(clean_url, hdrs)
-            missing = [p for p in add_pids if extracted and p not in extracted]
-            if fb_hdrs and (not asset_url or missing):
-                fb_asset, fb_extracted, fb_code = _fetch_look(clean_url, fb_hdrs)
-                if fb_asset:
-                    orig_hits = sum(1 for p in add_pids if p in extracted)
-                    fb_hits = sum(1 for p in add_pids if p in fb_extracted)
-                    if not asset_url or fb_hits > orig_hits or (not extracted and fb_extracted):
-                        print(f"[try_on AP fallback] OK via donor (HTTP {code}->{fb_code}, matched {orig_hits}->{fb_hits})", flush=True)
-                        return {"ok": True, "asset_url": fb_asset, "pids": fb_extracted or list(add_pids)}
-            if asset_url:
-                return {"ok": True, "asset_url": asset_url, "pids": extracted or list(add_pids)}
+            hdr_order = ([("donor", fb_hdrs), ("self", hdrs)] if fb_hdrs else [("self", hdrs)])
+            for tag, req_h in hdr_order:
+                asset_url, extracted, code = _fetch_look(clean_url, req_h)
+                if asset_url:
+                    if tag == "donor":
+                        print(f"[try_on /look/] OK via AP donor ({len(add_pids)} pids)", flush=True)
+                    return {"ok": True, "asset_url": asset_url, "pids": extracted or list(add_pids)}
 
         # 2. Фолбэк через look_model (add/remove относительно базы)
         params: dict[str, str] = {}
@@ -1320,7 +1315,7 @@ class ImvuClient:
 
         last_err = "Не удалось собрать образ."
         best_res = None
-        for req_h in ([hdrs, fb_hdrs] if fb_hdrs else [hdrs]):
+        for req_h in ([fb_hdrs, hdrs] if fb_hdrs else [hdrs]):
             for base_url in urls:
                 try:
                     r = requests.get(base_url, params=params, headers=req_h, timeout=12)
@@ -1546,38 +1541,30 @@ class ImvuClient:
         })
         user_uri = f"https://api.imvu.com/user/user-{target_uid}"
         chat_uri = f"https://api.imvu.com/chat/chat-{room_id}"
-        inv_urls: list[str] = []
+        inv_base = f"{chat_uri}/invites"
         try:
             gr = requests.get(chat_uri, headers=hdrs, timeout=8)
             if gr.status_code == 200:
                 rels = gr.json().get("denormalized", {}).get(chat_uri, {}).get("relations") or {}
-                for rk in ("invitations", "invites"):
-                    u = rels.get(rk)
-                    if u:
-                        inv_urls.append(u if u.startswith("http") else "https://api.imvu.com" + u)
+                u = rels.get("invites")
+                if u:
+                    inv_base = u if u.startswith("http") else "https://api.imvu.com" + u
         except Exception:
             pass
-        for fallback_u in (f"{chat_uri}/invitations", f"https://api.imvu.com/room/room-{room_id}/invitations"):
-            if fallback_u not in inv_urls:
-                inv_urls.append(fallback_u)
 
-        payloads = [
-            {"user": user_uri},
-            {"invitee": user_uri},
-            {"user_id": int(target_uid)},
+        attempts = [
+            (f"{inv_base}/user-{target_uid}", {}),
+            (inv_base, {"id": user_uri}),
+            (inv_base, {"cid": int(target_uid)}),
         ]
-        for url in inv_urls:
-            for body in payloads:
-                try:
-                    r = requests.post(url, headers=hdrs, json=body, timeout=8)
-                    print(f"[AUTO-INVITE] POST {url} {body} -> HTTP {r.status_code} {r.text[:140]}", flush=True)
-                    if r.status_code in (200, 201, 204):
-                        return True
-                    if r.status_code in (401, 403, 404, 405):
-                        break
-                except Exception as e:
-                    print(f"[AUTO-INVITE] ERR {url}: {e}", flush=True)
-                    break
+        for url, body in attempts:
+            try:
+                r = requests.post(url, headers=hdrs, json=body, timeout=8)
+                print(f"[AUTO-INVITE] POST {url} {body} -> HTTP {r.status_code} {r.text[:160]}", flush=True)
+                if r.status_code in (200, 201, 204):
+                    return True
+            except Exception as e:
+                print(f"[AUTO-INVITE] ERR {url}: {e}", flush=True)
         return False
 
     def _fetch_self_profile_sync(self) -> dict:
@@ -2058,7 +2045,7 @@ class AssetProxyCache:
             except Exception as e:
                 return 502, "text/plain", str(e).encode("utf-8")
 
-    def proxy_get(self, target_url: str, accept_hdr: str, extra: dict, config: dict | None = None) -> tuple[int, dict, bytes]:
+    def proxy_get(self, target_url: str, accept_hdr: str, extra: dict, config: dict | None = None, fallback_config: dict | None = None) -> tuple[int, dict, bytes]:
         parsed = urlparse(target_url)
         host = (parsed.hostname or "").lower()
         if parsed.scheme not in ("http", "https") or not (host == "imvu.com" or host.endswith(".imvu.com")):
@@ -2096,10 +2083,16 @@ class AssetProxyCache:
                 hdrs = build_api_headers(config, hdrs)
 
         last_err = ""
+        used_fb = False
         for attempt in range(3):
             try:
                 sess = self._get_session()
                 r = sess.get(target_url, headers=hdrs, timeout=25)
+                if r.status_code in (401, 403) and host == "api.imvu.com" and fallback_config and not used_fb:
+                    used_fb = True
+                    fb_extra = {"Accept": "application/json"} if is_api_img else {k: v for k, v in hdrs.items() if k.lower() not in ("cookie", "x-imvu-sauce", "x-imvu-application", "user-agent")}
+                    hdrs = build_api_headers(fallback_config, fb_extra)
+                    continue
                 if r.status_code == 401 and host == "api.imvu.com" and config and attempt == 0:
                     hdrs = build_api_headers(config, {"Accept": "application/json"})
                     continue
@@ -3184,6 +3177,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         if (uid === myUid) {
           apiPost("/api/action", { action: "broadcast_outfit", pids: activePids[uid] });
         }
+        viewer3D.syncDelta({ kind: "avatar_look", uid, asset_url: o.asset_url, pids: activePids[uid] });
         refreshAvatarDetails(true);
       } else {
         await applyExactPids(uid, o.pids || [], true, o.look_url || "");
@@ -3388,6 +3382,20 @@ WEB_HTML = r"""<!DOCTYPE html>
           nextPids = ["80", ...pids.filter(p => p !== "80")];
         } else {
           const cur = await ensureActivePids(uid);
+          if (!cur.length) {
+            const res = await apiPost("/api/tryon", { add: pids, uid, gender: "auto", replace: false });
+            if (!res.ok) throw new Error(res.error || "Не удалось собрать образ");
+            customLooks[uid] = res.asset_url;
+            if (res.pids && res.pids.length) activePids[uid] = [...res.pids];
+            if (participants[uid]) viewer3D.upsertAvatar(participants[uid], false);
+            if (uid === myUid && activePids[uid]?.length) {
+              apiPost("/api/action", { action: "broadcast_outfit", pids: activePids[uid] });
+            }
+            viewer3D.syncDelta({ kind: "avatar_look", uid, asset_url: res.asset_url, pids: activePids[uid] || pids });
+            refreshAvatarDetails(true);
+            $("mine-status").textContent = "Надето на " + $("target-name").textContent;
+            return;
+          }
           nextPids = [...cur];
           for (const p of pids) {
             if (!nextPids.includes(p)) nextPids.push(p);
@@ -4664,6 +4672,7 @@ WEB_HTML = r"""<!DOCTYPE html>
           customLooks[uid] = delta.asset_url;
           if (Array.isArray(delta.pids)) activePids[uid] = delta.pids;
           if (participants[uid]) this.upsertAvatar(participants[uid], false, delta.asset_url);
+          if (uid === controlledUid) refreshAvatarDetails(true);
         } else if (k === "avatar_look_reset" && delta.uid) {
           const uid = String(delta.uid);
           delete customLooks[uid];
@@ -5497,6 +5506,9 @@ WEB_HTML = r"""<!DOCTYPE html>
   function showGate(msg = "") {
     if (eventSource) { try { eventSource.close(); } catch {} eventSource = null; }
     if (viewer3D.running) viewer3D.stop();
+    myUid = ""; controlledUid = ""; participants = {};
+    customLooks = {}; activePids = {}; lastInfoKey = "";
+    imvuOutfits = []; invItems = []; friendsLoaded = false; roomsLoadedOnce = false;
     setAdminMode(false);
     toggleDrawer(false);
     syncFriendsAutoRefresh();
@@ -6250,7 +6262,12 @@ def run_server(port: int = DEFAULT_PORT):
                 acc = self.headers.get("X-Proxy-Accept") or self.headers.get("Accept", "")
                 extra = {k: self.headers[k] for k in ("X-Mesh-Quality-Hint", "X-Imvu-Application") if self.headers.get(k)}
                 cfg = sess.client.config or load_config(sess.client.config_path)
-                code, hdrs, body = proxy.proxy_get(target, acc, extra, config=cfg)
+                fb_cfg = None
+                if sess.client.ghost_mode and sess.client._ghost_host and sess.client._ghost_host.config:
+                    fb_cfg = sess.client._ghost_host.config
+                else:
+                    fb_cfg = sess.client._ap_fallback_config()
+                code, hdrs, body = proxy.proxy_get(target, acc, extra, config=cfg, fallback_config=fb_cfg)
                 self._send(code, hdrs.get("Content-Type", "application/octet-stream"), body, extra=hdrs)
             elif path == "/api/events":
                 try:
