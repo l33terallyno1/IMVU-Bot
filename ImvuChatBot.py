@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import gzip
 import json
 import queue
 import re
@@ -20,6 +21,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+import classic_converter
 
 try:
     import requests
@@ -1279,6 +1281,30 @@ class ImvuClient:
                 print(f"[try_on /look/] error: {e}")
                 return "", [], 0
 
+        def _with_classic(a_url: str, got: list[str]) -> dict:
+            final_pids = list(got or [])
+            rem_set = {str(x).strip() for x in (remove_pids or []) if str(x).strip()}
+            fc_env = __import__("os").environ.get("FORCE_CLASSIC", "").strip().lower()
+            fc_set = {x.strip() for x in fc_env.split(",") if x.strip()}
+            got_set = set(final_pids)
+            missing = [str(x).strip() for x in (add_pids or []) if str(x).strip() and str(x).strip() not in got_set and str(x).strip() not in rem_set]
+            av_pids: list[str] = []
+            for x in list(final_pids) + missing:
+                sp = str(x).strip()
+                if not sp.isdigit() or sp in av_pids or sp in rem_set:
+                    continue
+                want = (sp in missing) or (fc_env in ("1", "all", "true")) or (sp in fc_set)
+                if want:
+                    pkg = classic_converter.build_classic_product(sp)
+                    if pkg and pkg.get("kind") == "avatar":
+                        av_pids.append(sp)
+                        if sp not in got_set:
+                            final_pids.append(sp)
+                            got_set.add(sp)
+            if av_pids:
+                a_url = classic_converter.build_hybrid_avatar_manifest(a_url, av_pids)
+            return {"ok": True, "asset_url": a_url, "pids": final_pids}
+
         # 1. Прямая сборка точного состава через GET /look/<pids> (AP-донор в приоритете, чтобы IMVU не вырезал AP)
         if replace and (look_url or add_pids):
             clean_url = (
@@ -1329,7 +1355,7 @@ class ImvuClient:
                             cand = {"ok": True, "asset_url": v["data"]["asset_url"], "pids": got_pids}
                             missing_lm = [p for p in add_pids if got_pids and p not in got_pids]
                             if not missing_lm or req_h is fb_hdrs:
-                                return cand
+                                return _with_classic(cand["asset_url"], cand["pids"])
                             best_res = cand
                             break
                     if best_res is not None:
@@ -1337,7 +1363,7 @@ class ImvuClient:
                 except Exception as e:
                     last_err = str(e)
         if best_res is not None:
-            return best_res
+            return _with_classic(best_res["asset_url"], best_res["pids"])
         return {"ok": False, "error": last_err}
 
     def fetch_product_3d_sync(self, pid: str) -> dict:
@@ -1351,6 +1377,11 @@ class ImvuClient:
         base_extra = {"Accept": "application/json; charset=utf-8", "Origin": "https://www.imvu.com"}
         hdrs = self.headers(base_extra)
         use_hdrs = hdrs
+        _fc = __import__("os").environ.get("FORCE_CLASSIC", "").strip().lower()
+        if _fc and (_fc in ("1", "all", "true") or str(pid) in [x.strip() for x in _fc.split(",")]):
+            _cr = classic_converter.get_classic_product_info(pid)
+            if _cr:
+                return _cr
         p_url = f"https://api.imvu.com/product/product-{pid}"
         try:
             r = requests.get(p_url, headers=use_hdrs, timeout=12)
@@ -1368,6 +1399,9 @@ class ImvuClient:
                     print(f"[product3d] #{pid} no AP donor (self={self.config_path.name})", flush=True)
             if r.status_code != 200:
                 print(f"[product3d] HTTP {r.status_code} | {p_url} | {r.text[:160]}")
+                classic_res = classic_converter.get_classic_product_info(pid)
+                if classic_res:
+                    return classic_res
                 return {"ok": False, "status": r.status_code, "error": f"Товар #{pid}: HTTP {r.status_code}"}
             j = r.json()
             denorm = j.get("denormalized", {})
@@ -1395,6 +1429,10 @@ class ImvuClient:
                 if rs.status_code == 200:
                     asset_url = rs.json().get("denormalized", {}).get(scene_url, {}).get("data", {}).get("room_asset_url", "") or asset_url
 
+            if not asset_url:
+                classic_res = classic_converter.get_classic_product_info(pid)
+                if classic_res:
+                    return classic_res
             return {
                 "ok": True,
                 "pid": pid,
@@ -2063,6 +2101,8 @@ class AssetProxyCache:
     def proxy_get(self, target_url: str, accept_hdr: str, extra: dict, config: dict | None = None, fallback_config: dict | None = None) -> tuple[int, dict, bytes]:
         parsed = urlparse(target_url)
         host = (parsed.hostname or "").lower()
+        if host == "asset-server-akm.imvu.com" and parsed.path.startswith("/classic/"):
+            return classic_converter.serve_classic_path(parsed.path)
         if parsed.scheme not in ("http", "https") or not (host == "imvu.com" or host.endswith(".imvu.com")):
             print(f"[PROXY 403] {target_url}", flush=True)
             return 403, {"Content-Type": "text/plain"}, b"Forbidden"
@@ -3009,7 +3049,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         const img = document.createElement("img");
         img.className = "thumb";
         img.loading = "lazy";
-        img.src = "/api/proxy?url=" + encodeURIComponent(it.image);
+        img.src = proxyImgUrl(it.image);
         card.appendChild(img);
       } else {
         const ph = document.createElement("div");
@@ -3051,7 +3091,7 @@ WEB_HTML = r"""<!DOCTYPE html>
     const grid = $("trig-grid");
     const filt = ($("trig-filter").value || "").trim().toLowerCase();
     grid.innerHTML = "";
-    const list = currentTriggers.filter(t => !filt || t.toLowerCase().includes(filt));
+    const list = currentTriggers.filter(t => !/^imvu-pid-\d+/i.test(t) && (!filt || t.toLowerCase().includes(filt)));
     $("trig-status").textContent = tr("trig_count", list.length, $("target-name").textContent);
     if (!list.length) {
       grid.innerHTML = `<div class="hint">${tr("trig_none")}</div>`;
@@ -3086,7 +3126,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       if (p.img_url) {
         const img = document.createElement("img");
         img.className = "thumb";
-        img.src = "/api/proxy?url=" + encodeURIComponent(p.img_url);
+        img.src = proxyImgUrl(p.img_url);
         card.appendChild(img);
       } else {
         const ph = document.createElement("div");
@@ -3162,7 +3202,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         if (o.image) {
           const img = document.createElement("img");
           img.loading = "lazy";
-          img.src = "/api/proxy?url=" + encodeURIComponent(o.image);
+          img.src = proxyImgUrl(o.image);
           tile.appendChild(img);
         }
         const sp = document.createElement("span");
@@ -3239,7 +3279,7 @@ WEB_HTML = r"""<!DOCTYPE html>
       if (it.image) {
         const img = document.createElement("img");
         img.loading = "lazy";
-        img.src = "/api/proxy?url=" + encodeURIComponent(it.image);
+        img.src = proxyImgUrl(it.image);
         tile.appendChild(img);
       }
       const sp = document.createElement("span");
@@ -3459,15 +3499,59 @@ WEB_HTML = r"""<!DOCTYPE html>
   });
 
   // --- ProxyXHR & Жесты ---
+  function isDirectCdnEnabled() {
+    try {
+      const q = new URLSearchParams(location.search).get("direct_cdn");
+      if (q === "1" || q === "true") return true;
+      if (q === "0" || q === "false") return false;
+      const h = (location.hostname || "").toLowerCase();
+      return !(h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]");
+    } catch { return false; }
+  }
+  function getDirectCdnHost(urlStr, allowUserImages = false) {
+    if (!isDirectCdnEnabled()) return "";
+    try {
+      const pu = new URL(urlStr);
+      if (pu.protocol !== "https:" && pu.protocol !== "http:") return "";
+      if (pu.pathname.startsWith("/classic/")) return "";
+      const h = pu.hostname.toLowerCase();
+      if (h === "asset-server-akm.imvu.com" || h === "webasset-akm.imvu.com" || h === "static-akm.imvu.com") return h;
+      if (allowUserImages && /^userimages\d*\.imvu\.com$/i.test(h)) return h;
+    } catch {}
+    return "";
+  }
+  function proxyImgUrl(raw) {
+    if (!raw) return "";
+    let u = String(raw);
+    if (u.startsWith("//")) u = "https:" + u;
+    if (getDirectCdnHost(u, true)) return u;
+    return "/api/proxy?url=" + encodeURIComponent(u);
+  }
+
   class ProxyXHR extends XMLHttpRequest {
     open(method, url, async = true) {
       let u = (url && url.toString) ? url.toString() : String(url);
       if (u.startsWith("//")) u = "https:" + u;
-      if (/^https?:\/\//i.test(u)) u = "/api/proxy?url=" + encodeURIComponent(u);
+      this._directHost = "";
+      if (/^https?:\/\//i.test(u)) {
+        const dh = getDirectCdnHost(u, false);
+        if (dh) {
+          this._directHost = dh;
+        } else {
+          u = "/api/proxy?url=" + encodeURIComponent(u);
+        }
+      }
       return super.open(method, u, async);
     }
     setRequestHeader(name, value) {
       const l = String(name).toLowerCase();
+      if (this._directHost) {
+        if (l === "accept") return super.setRequestHeader("Accept", value);
+        if (l === "x-mesh-quality-hint" && this._directHost === "asset-server-akm.imvu.com") {
+          return super.setRequestHeader(name, value);
+        }
+        return;
+      }
       if (l === "accept") return super.setRequestHeader("X-Proxy-Accept", value);
       if (["user-agent","origin","referer","cookie","host","content-length"].includes(l)) return;
       return super.setRequestHeader(name, value);
@@ -4415,12 +4499,15 @@ WEB_HTML = r"""<!DOCTYPE html>
       const fid = String(forcedFid || ("loc-f-" + this._clientId.slice(2, 6) + "-" + (++this.furniSeq) + "-" + Date.now().toString(36).slice(-4)));
       if (this.localFurnis.includes(fid)) return;
       let node = "";
+      const wantNode = String(prod.parent_bone || "").trim();
+      const wantFloor = wantNode ? wantNode.toLowerCase().includes("floor") : String(prod.asset_url || "").includes("/classic/");
       if (forcedNode) {
         node = String(forcedNode);
       } else {
         try { node = this.policy.getNearestTargetFurnitureNodeIdWithoutAsset(prod.asset_url) || ""; } catch {}
+        if (wantFloor && node && !node.toLowerCase().includes("floor")) node = "";
       }
-      if (!node) node = "furniture.Floor.01";
+      if (!node) node = wantNode || "furniture.Floor.01";
       this.furniParents[fid] = node;
       this.furniTransforms[fid] = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, rotOrder: 0, scale: 1, pFid: "", pFan: node };
       const comp = this.NS.AsyncCompletion.implement({
@@ -4443,7 +4530,7 @@ WEB_HTML = r"""<!DOCTYPE html>
           this.rebuildFurniSelect();
           if (this.editMode) this._updateEditBar();
         },
-        onFailure: () => {},
+        onFailure: (c, s, m) => { appendChat({ ts: "--:--", kind: "error", text: `addFurni FAIL (${prod.name || fid}): ${m || s || c || "err"}` }); },
       }).deleteLater();
       this.policy.addFurnitureItem(prod.asset_url, fid, "", node, Number(prod.category_id || 0), null, false, false, true, true, comp);
       this.localFurnis.push(fid);
@@ -4931,7 +5018,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         const img = document.createElement("img");
         img.className = "room-thumb";
         img.loading = "lazy";
-        img.src = "/api/proxy?url=" + encodeURIComponent(r.image);
+        img.src = proxyImgUrl(r.image);
         card.appendChild(img);
       } else {
         const ph = document.createElement("div");
@@ -4998,7 +5085,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         const img = document.createElement("img");
         img.className = "thumb";
         img.loading = "lazy";
-        img.src = "/api/proxy?url=" + encodeURIComponent(f.avatar);
+        img.src = proxyImgUrl(f.avatar);
         card.appendChild(img);
       }
       const stateTxt = f.online ? tr("online_lbl") : tr("offline_lbl");
@@ -6193,24 +6280,65 @@ def run_server(port: int = DEFAULT_PORT):
     mgr = SessionManager(room_hub=room_hub)
     proxy = AssetProxyCache()
 
+    _GZ_CACHE: dict[str, bytes] = {}
+    _GZ_LOCK = threading.Lock()
+    _GZ_TYPES = (
+        "text/", "application/json", "application/javascript",
+        "application/wasm", "model/", "image/svg", "application/octet-stream",
+    )
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, fmt, *args):
             pass
 
-        def _send(self, code: int, ctype: str, body: bytes, extra: dict | None = None, cc: str = "no-store"):
+        def _send(self, code: int, ctype: str, body: bytes, extra: dict | None = None, cc: str = "no-store", gz_key: str = ""):
             try:
+                has_ce = bool(extra and any(k.lower() == "content-encoding" for k in extra))
+                ae = (self.headers.get("Accept-Encoding") or "").lower()
+                ct_low = (ctype or "").lower()
+                is_packed = (
+                    body[:4] in (b"\x89PNG", b"OggS", b"GIF8", b"RIFF")
+                    or body[:2] in (b"\x1f\x8b", b"\xff\xd8")
+                )
+                use_gz = (
+                    not has_ce
+                    and "gzip" in ae
+                    and len(body) >= 1024
+                    and not is_packed
+                    and ct_low.startswith(_GZ_TYPES)
+                )
+                payload = body
+                if use_gz:
+                    if gz_key:
+                        with _GZ_LOCK:
+                            cached_gz = _GZ_CACHE.get(gz_key)
+                        if cached_gz is None:
+                            cached_gz = gzip.compress(body, compresslevel=5)
+                            with _GZ_LOCK:
+                                _GZ_CACHE[gz_key] = cached_gz
+                        payload = cached_gz
+                    else:
+                        payload = gzip.compress(body, compresslevel=4)
+
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", cc)
+                if use_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
                 if extra:
+                    skip = {"content-type", "content-length", "cache-control"}
+                    if use_gz:
+                        skip.update({"content-encoding", "vary"})
                     for k, v in extra.items():
-                        if k.lower() not in ("content-type", "content-length", "cache-control"):
+                        if k.lower() not in skip:
                             self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(payload)
             except OSError:
                 pass
 
@@ -6269,8 +6397,23 @@ def run_server(port: int = DEFAULT_PORT):
                 force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
                 self._send_json(sess.client.fetch_inventory_sync(force=force))
             elif path.startswith("/engine/"):
-                code, mime, body = proxy.get_engine_file(path[len("/engine/"):])
-                self._send(code, mime, body, cc="public, max-age=86400" if code == 200 else "no-store")
+                ef = path[len("/engine/"):]
+                code, mime, body = proxy.get_engine_file(ef)
+                self._send(
+                    code, mime, body,
+                    cc="public, max-age=604800, immutable" if code == 200 else "no-store",
+                    gz_key=f"eng:{ef}:{len(body)}" if code == 200 else "",
+                )
+            elif path.startswith("/classic/"):
+                code, hdrs, body = classic_converter.serve_classic_path(path)
+                cc_val = "no-store"
+                if code == 200:
+                    cc_val = (
+                        "public, max-age=3600"
+                        if (path.endswith("/manifest.json") and "/avatar/" not in path)
+                        else "public, max-age=604800, immutable"
+                    )
+                self._send(code, hdrs.get("Content-Type", "application/octet-stream"), body, extra=hdrs, cc=cc_val)
             elif path == "/api/proxy":
                 qs = parse_qs(parsed.query)
                 target = (qs.get("url") or [""])[0]
@@ -6283,7 +6426,21 @@ def run_server(port: int = DEFAULT_PORT):
                 else:
                     fb_cfg = sess.client._ap_fallback_config()
                 code, hdrs, body = proxy.proxy_get(target, acc, extra, config=cfg, fallback_config=fb_cfg)
-                self._send(code, hdrs.get("Content-Type", "application/octet-stream"), body, extra=hdrs)
+                cc_val = "no-store"
+                if code == 200:
+                    tp = urlparse(target)
+                    th = (tp.hostname or "").lower()
+                    if th == "asset-server-akm.imvu.com" and tp.path.startswith("/classic/"):
+                        cc_val = (
+                            "public, max-age=3600"
+                            if (tp.path.endswith("/manifest.json") and "/avatar/" not in tp.path)
+                            else "public, max-age=604800, immutable"
+                        )
+                    elif th in proxy.CACHEABLE_HOSTS:
+                        cc_val = "public, max-age=604800, immutable"
+                    elif th == "api.imvu.com" and tp.path.startswith(("/bootstrap/", "/image_avatar/", "/rendered_image/")):
+                        cc_val = "public, max-age=3600"
+                self._send(code, hdrs.get("Content-Type", "application/octet-stream"), body, extra=hdrs, cc=cc_val)
             elif path == "/api/events":
                 try:
                     self.send_response(200)
